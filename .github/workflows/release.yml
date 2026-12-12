@@ -1,0 +1,27 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+      - run: ./build.ps1
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/DocuLoom.exe
+            dist/DocuLoom.exe.sha256
+          generate_release_notes: true
