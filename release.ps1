@@ -19,12 +19,23 @@ $init = [IO.File]::ReadAllText($initFile) -replace '__version__ = ".*"', "__vers
 $last = git describe --tags --abbrev=0 2>$null
 $range = if ($last) { "$last..HEAD" } else { "HEAD" }
 $notes = (git log $range --pretty=format:"- %s") -join "`n"
+$section = "## $Version - $(Get-Date -Format yyyy-MM-dd)`n`n$notes`n`n"
 $changelogFile = Join-Path $PSScriptRoot "CHANGELOG.md"
 $body = [IO.File]::ReadAllText($changelogFile) -replace '^# Changelog\s*', ''
-$entry = "# Changelog`n`n## $Version - $(Get-Date -Format yyyy-MM-dd)`n`n$notes`n`n"
-[IO.File]::WriteAllText($changelogFile, $entry + $body, $utf8)
+[IO.File]::WriteAllText($changelogFile, "# Changelog`n`n$section$body", $utf8)
 
 git add -A
 git commit -m "Release v$Version"
 git tag -a "v$Version" -m "v$Version"
-Write-Host "Created v$Version. Publish it with: git push origin HEAD v$Version"
+
+.\build.ps1
+if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+
+$archive = Join-Path $PSScriptRoot "releases\v$Version"
+New-Item -ItemType Directory -Force (Join-Path $archive "local") | Out-Null
+Copy-Item dist\DocuLoom.exe, dist\DocuLoom.exe.sha256 (Join-Path $archive "local")
+[IO.File]::WriteAllText((Join-Path $archive "notes.md"), $section, $utf8)
+
+Write-Host "Created v$Version and saved the local build in releases\v$Version\local."
+Write-Host "Publish it with: git push origin HEAD v$Version"
+Write-Host "After the GitHub build finishes, run: .\fetch-release.ps1 $Version"

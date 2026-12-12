@@ -1,10 +1,17 @@
 import threading
 
 import pytest
+import win32com.client
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
-from doculoom.engine import Cancelled, ConversionError, Options, Source, classify, merge, parse_pages
+from doculoom.engine import office
+from doculoom.engine.kinds import MAX_TIFF_PAGES
+from doculoom.engine import Cancelled, ConversionError, Options, PasswordError, Source, classify, inspect, merge, parse_pages
+
+
+def merge_skipped(*args, **kwargs):
+    return merge(*args, **kwargs).skipped
 
 
 def make_pdf(path, pages, password=None):
@@ -43,7 +50,7 @@ def test_merge_pdfs_with_ranges_and_bookmarks(tmp_path):
     a = make_pdf(tmp_path / "a.pdf", 3)
     b = make_pdf(tmp_path / "b.pdf", 2)
     out = tmp_path / "out.pdf"
-    skipped = merge([Source(a), Source(b, "2")], out)
+    skipped = merge_skipped([Source(a), Source(b, "2")], out)
     reader = PdfReader(out)
     assert skipped == []
     assert len(reader.pages) == 4
@@ -70,7 +77,7 @@ def test_images(tmp_path):
     frames[0].save(gif, save_all=True, append_images=frames[1:])
 
     out = tmp_path / "out.pdf"
-    skipped = merge([Source(p) for p in (rgba, jpg, tiff, gif)], out)
+    skipped = merge_skipped([Source(p) for p in (rgba, jpg, tiff, gif)], out)
     reader = PdfReader(out)
     assert skipped == []
     assert len(reader.pages) == 1 + 1 + 2 + 1
@@ -101,7 +108,7 @@ def test_text_formats(tmp_path):
         path.write_text(body, encoding="utf-8")
         sources.append(Source(path))
     out = tmp_path / "out.pdf"
-    skipped = merge(sources, out)
+    skipped = merge_skipped(sources, out)
     assert skipped == []
     assert len(PdfReader(out).pages) == 4
 
@@ -114,7 +121,7 @@ def test_bad_files_are_skipped(tmp_path):
     unsupported = tmp_path / "x.zip"
     unsupported.write_bytes(b"zip")
     out = tmp_path / "out.pdf"
-    skipped = merge([Source(p) for p in (corrupt, locked, unsupported, good)], out)
+    skipped = merge_skipped([Source(p) for p in (corrupt, locked, unsupported, good)], out)
     assert [name for name, _ in skipped] == ["corrupt.pdf", "locked.pdf", "x.zip"]
     assert len(PdfReader(out).pages) == 2
 
@@ -123,7 +130,7 @@ def test_invalid_range_skips_file(tmp_path):
     a = make_pdf(tmp_path / "a.pdf", 1)
     b = make_pdf(tmp_path / "b.pdf", 2)
     out = tmp_path / "out.pdf"
-    skipped = merge([Source(a, "5"), Source(b)], out)
+    skipped = merge_skipped([Source(a, "5"), Source(b)], out)
     assert [name for name, _ in skipped] == ["a.pdf"]
     assert len(PdfReader(out).pages) == 2
 
@@ -150,7 +157,7 @@ def test_office_document(tmp_path):
 
     def run():
         try:
-            result["skipped"] = merge([Source(doc)], out)
+            result["skipped"] = merge_skipped([Source(doc)], out)
         except ConversionError as exc:
             result["error"] = exc
 
@@ -161,3 +168,87 @@ def test_office_document(tmp_path):
         pytest.skip(str(result["error"]))
     assert result["skipped"] == []
     assert len(PdfReader(out).pages) == 1
+
+
+def test_result_counts_pages_and_reports_progress(tmp_path):
+    a = make_pdf(tmp_path / "a.pdf", 3)
+    img = tmp_path / "b.png"
+    Image.new("RGB", (40, 40), "red").save(img)
+    events = []
+    result = merge([Source(a, "1-2"), Source(img)], tmp_path / "out.pdf", progress=lambda *args: events.append(args))
+    assert result.pages == 3
+    assert result.skipped == []
+    stages = [event[0] for event in events]
+    assert stages[0] == "convert" and stages[-1] == "write"
+    copies = [event for event in events if event[0] == "copy"]
+    assert [event[1] for event in copies] == [1, 2, 3]
+    assert all(event[2] == 3 for event in copies)
+
+
+def test_inspect(tmp_path):
+    pdf = make_pdf(tmp_path / "a.pdf", 4)
+    png = tmp_path / "b.png"
+    Image.new("RGB", (10, 10)).save(png)
+    tiff = tmp_path / "c.tif"
+    frames = [Image.new("RGB", (10, 10), c) for c in ("red", "green", "blue")]
+    frames[0].save(tiff, save_all=True, append_images=frames[1:])
+    doc = tmp_path / "d.docx"
+    doc.write_bytes(b"x")
+    assert inspect(pdf) == 4
+    assert inspect(png) == 1
+    assert inspect(tiff) == 3
+    assert inspect(doc) is None
+    with pytest.raises(ConversionError):
+        inspect(tmp_path / "e.zip")
+    locked = make_pdf(tmp_path / "locked.pdf", 1, password="secret")
+    with pytest.raises(PasswordError):
+        inspect(locked)
+
+
+def test_tiff_over_the_page_cap_is_rejected(tmp_path):
+    tiff = tmp_path / "big.tif"
+    frames = [Image.new("1", (1, 1)) for _ in range(MAX_TIFF_PAGES + 1)]
+    frames[0].save(tiff, save_all=True, append_images=frames[1:])
+    with pytest.raises(ConversionError, match="more than"):
+        inspect(tiff)
+    ok = make_pdf(tmp_path / "ok.pdf", 1)
+    skipped = merge_skipped([Source(tiff), Source(ok)], tmp_path / "out.pdf")
+    assert [name for name, _ in skipped] == ["big.tif"]
+
+
+def test_stuck_office_conversion_times_out(monkeypatch, tmp_path):
+    release = threading.Event()
+
+    class Docs:
+        def Open(self, *args, **kwargs):
+            release.wait(10)
+            raise RuntimeError("Office was stopped")
+
+    class App:
+        Documents = Docs()
+
+        def Quit(self):
+            pass
+
+    pids = iter([set(), {4242}])
+    killed = []
+    monkeypatch.setattr(office, "OFFICE_TIMEOUT", 0.2)
+    monkeypatch.setattr(office, "_pids", lambda image: next(pids))
+    monkeypatch.setattr(office.os, "kill", lambda pid, sig: (killed.append(pid), release.set()))
+    monkeypatch.setattr(win32com.client, "DispatchEx", lambda name: App())
+
+    doc = tmp_path / "a.docx"
+    doc.write_bytes(b"x")
+    result = {}
+
+    def run():
+        try:
+            office.office_to_pdf(doc, tmp_path)
+        except ConversionError as exc:
+            result["error"] = str(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(20)
+    assert "Timed out" in result["error"]
+    assert killed == [4242]

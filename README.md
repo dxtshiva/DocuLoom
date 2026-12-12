@@ -17,10 +17,11 @@ Word, Excel, and PowerPoint files are converted with Microsoft Office when it is
 
 ## Using Merge
 
-1. Add files with **Add files** or drag them into the list.
-2. Reorder with **Up** and **Down** or by dragging rows. Double-click the **Range** cell of a PDF to keep only some pages, for example `1-3,5,8-`.
-3. Adjust image and text page settings in the right panel.
-4. Click **Merge** and choose where to save the PDF.
+1. Add files with **Add files** or drag them into the list. Each file is checked in the background and shows its status when done.
+2. Reorder with **Up** and **Down** or by dragging rows. Double-click the **Pages** cell of a PDF to keep only some pages, for example `1-3,5,8-`.
+3. Hover a PDF or image row to see a preview of its first page.
+4. Adjust image and text page settings in the right panel.
+5. Click **Merge** once every file is checked, and choose where to save the PDF. A progress window shows the conversion and the pages being copied, then the result.
 
 Password-protected or unreadable files are flagged in the list and skipped. The theme can be changed under **View > Theme**.
 
@@ -51,7 +52,21 @@ This writes `dist\DocuLoom.exe` and `dist\DocuLoom.exe.sha256`.
 git push origin HEAD v0.2.0
 ```
 
-`release.ps1` runs the tests, updates the version and `CHANGELOG.md`, commits, and creates the tag `v0.2.0`. Pushing the tag starts the GitHub Actions workflow, which builds the executable and publishes a GitHub Release with `DocuLoom.exe` and its checksum.
+`release.ps1` runs the tests, updates the version and `CHANGELOG.md`, commits, creates the tag `v0.2.0`, builds the executable, and saves it in `releases\v0.2.0\local` with its checksum and the release notes. Pushing the tag starts the GitHub Actions workflow, which builds the executable and publishes a GitHub Release with `DocuLoom.exe` and its checksum.
+
+Once that workflow has finished, keep the GitHub-built copy too:
+
+```powershell
+.\fetch-release.ps1 0.2.0
+```
+
+This downloads the release files into `releases\v0.2.0\github` and checks them against the published checksum. The `releases` folder is not committed. Every GitHub Release keeps its files permanently.
+
+## Source layout
+
+- `src\doculoom\engine` converts files to PDF and merges them.
+- `src\doculoom\ui` holds the window: file list, options panel, progress popup, workers, theme.
+- `assets` holds the icon, file-type icons, and the Inter font. See `THIRD_PARTY_NOTICES.md`.
 
 ## Icon
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from doculoom import theme  # noqa: E402
+from doculoom import palette  # noqa: E402
 
 SIZE = 1024
 UNIT = SIZE / 96
@@ -24,15 +24,15 @@ def sheet(box, fill, angle, pivot):
 
 def draw():
     canvas = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    ImageDraw.Draw(canvas).rounded_rectangle(scaled(8, 8, 88, 88), radius=16 * UNIT, fill=theme.TEAL)
-    canvas.alpha_composite(sheet((22, 18, 56, 64), theme.TEAL_LIGHT, 10, (39, 41)))
-    canvas.alpha_composite(sheet((40, 30, 74, 76), theme.WHITE, -8, (57, 53)))
+    ImageDraw.Draw(canvas).rounded_rectangle(scaled(8, 8, 88, 88), radius=16 * UNIT, fill=palette.TEAL)
+    canvas.alpha_composite(sheet((22, 18, 56, 64), palette.TEAL_LIGHT, 10, (39, 41)))
+    canvas.alpha_composite(sheet((40, 30, 74, 76), palette.WHITE, -8, (57, 53)))
     points = [tuple(scaled(x, y)) for x, y in ((30, 34), (52, 44), (36, 54), (62, 62), (46, 72))]
     pen = ImageDraw.Draw(canvas)
-    pen.line(points, fill=theme.CORAL, width=round(4 * UNIT), joint="curve")
+    pen.line(points, fill=palette.CORAL, width=round(4 * UNIT), joint="curve")
     for x, y in points:
         radius = 2 * UNIT
-        pen.ellipse((x - radius, y - radius, x + radius, y + radius), fill=theme.CORAL)
+        pen.ellipse((x - radius, y - radius, x + radius, y + radius), fill=palette.CORAL)
     return canvas
 
 

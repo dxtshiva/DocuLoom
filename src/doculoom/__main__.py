@@ -1,3 +1,3 @@
-from doculoom.gui import main
+from doculoom.ui.app import main
 
 main()
