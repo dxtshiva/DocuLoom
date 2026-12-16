@@ -1,4 +1,6 @@
-"""The file list card: rows, page-range editing, drag and drop, and hover preview."""
+"""The file list card: rows, page-range editing, drag and drop, passwords, repair, and hover preview."""
+import contextlib
+import tempfile
 from collections import OrderedDict
 from pathlib import Path
 
@@ -10,12 +12,17 @@ from PySide6.QtWidgets import (
 )
 
 from doculoom import engine, palette
-from doculoom.ui import filetypes, resources, workers
+from doculoom.ui import filetypes, prompts, resources, workers
 
-PATH, KIND, PAGES, RANGE, LEVEL, JOB = (Qt.ItemDataRole.UserRole + n for n in range(6))
+(PATH, KIND, PAGES, RANGE, LEVEL, JOB, KEY, USABLE, FEATURES, REPAIRABLE, PROMPTED, WORK, CHECKED,
+ LOCKED, PASSWORD, ASKED) = (Qt.ItemDataRole.UserRole + n for n in range(16))
 NAME, TYPE, PAGES_COLUMN, STATUS = range(4)
-HEADERS = ["Name", "Type", "Pages", "Status"]
-COLUMN_WIDTHS = {TYPE: 110, PAGES_COLUMN: 120, STATUS: 200}
+COLUMNS = {
+    "merge": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
+    "convert": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
+    "compress": [("name", "Name", 0), ("type", "Type", 90), ("original", "Original size", 120),
+                 ("compressed", "Compressed size", 140), ("status", "Status", 160)],
+}
 ROW_HEIGHT = 56
 ICON_SIZE = 28
 PAD = 14
@@ -43,7 +50,7 @@ class RowDelegate(QStyledItemDelegate):
         return QSize(0, ROW_HEIGHT)
 
     def createEditor(self, parent, option, index):
-        if index.column() != PAGES_COLUMN:
+        if self.tree.keys[index.column()] != "pages":
             return None
         editor = QLineEdit(parent)
         editor.setPlaceholderText("All pages")
@@ -77,7 +84,7 @@ class RowDelegate(QStyledItemDelegate):
                 icon.paint(painter, QRect(left, rect.center().y() - ICON_SIZE // 2, ICON_SIZE, ICON_SIZE))
             left += ICON_SIZE + 12
         colour = option.palette.text().color()
-        if index.column() == STATUS:
+        if self.tree.keys[index.column()] == "status":
             colour = status_colour(index.siblingAtColumn(NAME).data(LEVEL), option.palette)
         mode = Qt.TextElideMode.ElideMiddle if index.column() == NAME else Qt.TextElideMode.ElideRight
         width = rect.right() - PAD - left
@@ -93,10 +100,11 @@ class _Tree(QTreeWidget):
     hover_changed = Signal(object)
     range_committed = Signal(object, str)
 
-    def __init__(self):
+    def __init__(self, columns):
         super().__init__()
         self.hover_item = None
-        self.setHeaderLabels(HEADERS)
+        self.keys = [key for key, _, _ in columns]
+        self.setHeaderLabels([label for _, label, _ in columns])
         self.setRootIsDecorated(False)
         self.setMouseTracking(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -108,9 +116,10 @@ class _Tree(QTreeWidget):
         header = self.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(NAME, QHeaderView.ResizeMode.Stretch)
-        for column, width in COLUMN_WIDTHS.items():
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.setColumnWidth(column, width)
+        for column, (_, _, width) in enumerate(columns):
+            if width:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+                self.setColumnWidth(column, width)
         header.setSectionsMovable(False)
 
     def _set_hover(self, item):
@@ -184,18 +193,23 @@ class PreviewPopup(QLabel):
 
 
 class FileList(QFrame):
-    """Card holding the file rows, with background checks and hover previews."""
+    """Card holding the file rows, with background checks, repair, and hover previews."""
 
     state_changed = Signal()
 
-    def __init__(self):
+    def __init__(self, mode="merge"):
         super().__init__()
+        self.mode = mode
+        self.target = ""
         self.setObjectName("card")
-        self.tree = _Tree()
+        self.tree = _Tree(COLUMNS[mode])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.addWidget(self.tree)
 
+        self.ask_repair = prompts.ask_repair
+        self.ask_passwords = prompts.ask_passwords
+        self.workdir = tempfile.TemporaryDirectory()
         self.inspector = workers.Inspector(self)
         self.inspector.done.connect(self._check_done)
         self.loader = workers.PreviewLoader(self)
@@ -203,6 +217,7 @@ class FileList(QFrame):
         self.popup = PreviewPopup()
         self._cache = OrderedDict()
         self._jobs = {}
+        self._next_key = 0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(HOVER_DELAY_MS)
@@ -211,6 +226,14 @@ class FileList(QFrame):
         self.tree.files_dropped.connect(self.add_files)
         self.tree.range_committed.connect(self._commit_range)
         self.tree.hover_changed.connect(self._hover_changed)
+        self.tree.itemClicked.connect(self._item_clicked)
+
+    def column(self, key):
+        return self.tree.keys.index(key)
+
+    def set_cell(self, item, key, text):
+        if key in self.tree.keys:
+            item.setText(self.column(key), text)
 
     def count(self):
         return self.tree.topLevelItemCount()
@@ -221,8 +244,74 @@ class FileList(QFrame):
     def _items(self):
         return [self.tree.topLevelItem(i) for i in range(self.count())]
 
+    def _source(self, item):
+        original, work = Path(item.data(NAME, PATH)), item.data(NAME, WORK)
+        return engine.Source(
+            Path(work) if work else original, item.data(NAME, RANGE) or "", original if work else None,
+            item.data(NAME, PASSWORD) or "",
+        )
+
+    def _blocked(self, item):
+        """Return why the row cannot be turned into the target format, or an empty string."""
+        return engine.why_not(Path(item.data(NAME, PATH)), self.target) if self.target else ""
+
+    def _usable(self, item):
+        return bool(item.data(NAME, USABLE)) and not self._blocked(item)
+
+    def set_target(self, target):
+        """Set the format the files are to be converted to, and update every row."""
+        self.target = target
+        for item in self._items():
+            self._show_status(item)
+        self.tree.viewport().update()
+        self.state_changed.emit()
+
+    def _show_status(self, item):
+        """Show the check result of a row, or why it cannot be processed."""
+        checked = item.data(NAME, CHECKED)
+        if item.data(NAME, LEVEL) == "busy" or not checked:
+            return
+        level, message = checked
+        if item.data(NAME, USABLE):
+            reason = self._blocked(item)
+            if reason:
+                level, message = "warn", reason
+            elif item.data(NAME, PAGES) is not None:
+                try:
+                    engine.parse_pages(item.data(NAME, RANGE) or "", item.data(NAME, PAGES))
+                except ValueError as exc:
+                    level, message = "error", str(exc)
+        item.setData(NAME, LEVEL, level)
+        self.set_cell(item, "status", message)
+
+    def entries(self):
+        """Return (key, Source) for every file that can be processed."""
+        return [(item.data(NAME, KEY), self._source(item)) for item in self._items() if self._usable(item)]
+
     def sources(self):
-        return [engine.Source(Path(item.data(NAME, PATH)), item.data(NAME, RANGE) or "") for item in self._items()]
+        return [source for _, source in self.entries()]
+
+    def unusable(self):
+        """Return (name, status) for every file that cannot be processed."""
+        status = self.column("status")
+        return [(item.text(NAME), item.text(status)) for item in self._items() if not self._usable(item)]
+
+    def risks(self):
+        """Return the names of the signed files and of the restricted files."""
+        usable = [item for item in self._items() if self._usable(item)]
+        return tuple(
+            [item.text(NAME) for item in usable if feature in (item.data(NAME, FEATURES) or [])]
+            for feature in ("signed", "restricted")
+        )
+
+    def set_outcome(self, key, status, level, size=None):
+        """Show the result of processing on the row with this key."""
+        for item in self._items():
+            if item.data(NAME, KEY) == key:
+                item.setData(NAME, LEVEL, level)
+                self.set_cell(item, "status", status)
+                self.set_cell(item, "compressed", prompts.format_size(size) if size else "–")
+        self.tree.viewport().update()
 
     def add_files(self, paths):
         for raw in paths:
@@ -232,33 +321,117 @@ class FileList(QFrame):
         self.state_changed.emit()
 
     def _new_item(self, path):
-        label, key = filetypes.describe(path)
-        item = QTreeWidgetItem(["", label, "…", "Checking…"])
+        label, icon = filetypes.describe(path)
+        item = QTreeWidgetItem([""] * len(self.tree.keys))
         item.setText(NAME, path.name)
-        item.setIcon(NAME, resources.file_icon(key))
+        self.set_cell(item, "type", label)
+        self.set_cell(item, "pages", "…")
+        self.set_cell(item, "original", prompts.format_size(path.stat().st_size))
+        self.set_cell(item, "compressed", "–")
+        self.set_cell(item, "status", "Checking…")
+        item.setIcon(NAME, resources.file_icon(icon))
         item.setData(NAME, PATH, str(path))
         item.setData(NAME, KIND, engine.classify(path))
         item.setData(NAME, LEVEL, "busy")
+        item.setData(NAME, KEY, self._next_key)
+        self._next_key += 1
         item.setFlags((item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled)
-        job = self.inspector.submit(path)
-        item.setData(NAME, JOB, job)
-        self._jobs[job] = item
+        self._start(item, self.inspector.submit(path))
         return item
 
-    def _check_done(self, job, pages, level, message):
+    def _start(self, item, job):
+        item.setData(NAME, JOB, job)
+        self._jobs[job] = item
+
+    def _check_done(self, job, result):
         item = self._jobs.pop(job, None)
         if item is None:
             return
-        item.setData(NAME, PAGES, pages)
+        if item.data(NAME, USABLE) and not result.usable:
+            result = workers.CheckResult(item.data(NAME, PAGES), "warn", "Repair failed", usable=True,
+                                         features=frozenset(item.data(NAME, FEATURES)))
+        level, message = result.level, result.message
+        if self.mode != "merge" and level == "info":
+            if self.mode == "convert" or Path(item.data(NAME, PATH)).suffix.lower() in engine.OOXML_EXT:
+                level, message = "ok", "Ready"
+            else:
+                message = "Converted to PDF"
+        item.setData(NAME, PAGES, result.pages)
+        item.setData(NAME, CHECKED, (level, message))
         item.setData(NAME, LEVEL, level)
-        item.setText(STATUS, message)
-        item.setText(PAGES_COLUMN, self._pages_text(item))
-        if level == "warn":
-            item.setIcon(NAME, resources.file_icon("locked"))
-        if item.data(NAME, KIND) == "pdf" and level == "ok":
+        item.setData(NAME, USABLE, result.usable)
+        item.setData(NAME, FEATURES, sorted(result.features.union(item.data(NAME, FEATURES) or [])))
+        item.setData(NAME, LOCKED, result.locked)
+        item.setData(NAME, REPAIRABLE, result.repairable)
+        if result.repaired:
+            item.setData(NAME, WORK, str(result.repaired))
+        self._show_status(item)
+        self.set_cell(item, "pages", self._pages_text(item))
+        icon = "locked" if result.locked else filetypes.describe(Path(item.data(NAME, PATH)))[1]
+        item.setIcon(NAME, resources.file_icon(icon))
+        if item.data(NAME, KIND) == "pdf" and result.usable and self.mode != "compress":
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
         self.tree.viewport().update()
         self.state_changed.emit()
+        if not self.pending():
+            QTimer.singleShot(0, self._after_checks)
+
+    def _after_checks(self):
+        """Ask for the passwords of newly locked files, then offer repairs."""
+        if self.pending():
+            return
+        locked = [i for i in self._items() if i.data(NAME, LOCKED) and not i.data(NAME, ASKED)]
+        if locked:
+            self._ask_for_passwords(locked)
+        else:
+            self._offer_repairs()
+
+    def _ask_for_passwords(self, items):
+        for item in items:
+            item.setData(NAME, ASKED, True)
+        answers = self.ask_passwords(self, [(item.text(NAME), item.data(NAME, PATH)) for item in items])
+        unlocked = [(item, password) for item, password in zip(items, answers) if password is not None]
+        for item, password in unlocked:
+            self._unlock(item, password)
+        if unlocked:
+            self.state_changed.emit()
+        else:
+            self._offer_repairs()
+
+    def _unlock(self, item, password):
+        item.setData(NAME, PASSWORD, password)
+        item.setData(NAME, LOCKED, False)
+        item.setData(NAME, PROMPTED, False)
+        item.setData(NAME, LEVEL, "busy")
+        self.set_cell(item, "pages", "…")
+        self.set_cell(item, "status", "Checking…")
+        self._start(item, self.inspector.submit(Path(item.data(NAME, PATH)), password))
+
+    def _item_clicked(self, item, column):
+        if column == self.column("status") and item.data(NAME, LOCKED) and not self.pending():
+            self._ask_for_passwords([i for i in self._items() if i.data(NAME, LOCKED)])
+
+    def _offer_repairs(self):
+        if self.pending():
+            return
+        items = [i for i in self._items() if i.data(NAME, REPAIRABLE) and not i.data(NAME, PROMPTED)]
+        if not items:
+            return
+        for item in items:
+            item.setData(NAME, PROMPTED, True)
+        choices = self.ask_repair(self, [item.text(NAME) for item in items])
+        for item, accepted in zip(items, choices):
+            if accepted:
+                self._repair(item)
+        self.state_changed.emit()
+
+    def _repair(self, item):
+        item.setData(NAME, LEVEL, "busy")
+        item.setData(NAME, REPAIRABLE, False)
+        self.set_cell(item, "status", "Repairing…")
+        out = Path(self.workdir.name) / f"{item.data(NAME, KEY)}.pdf"
+        self._start(item, self.inspector.submit_repair(
+            Path(item.data(NAME, PATH)), out, item.data(NAME, PASSWORD) or ""))
 
     @staticmethod
     def _pages_text(item):
@@ -273,29 +446,30 @@ class FileList(QFrame):
     def _commit_range(self, item, text):
         if item.data(NAME, PAGES) is None:
             return
-        text = text.strip()
-        item.setData(NAME, RANGE, text)
-        try:
-            engine.parse_pages(text, item.data(NAME, PAGES))
-            level, message = "ok", "Ready"
-        except ValueError as exc:
-            level, message = "error", str(exc)
-        item.setData(NAME, LEVEL, level)
-        item.setText(STATUS, message)
-        item.setText(PAGES_COLUMN, self._pages_text(item))
+        item.setData(NAME, RANGE, text.strip())
+        self._show_status(item)
+        self.set_cell(item, "pages", self._pages_text(item))
 
     def _forget(self, item):
         job = item.data(NAME, JOB)
         self.inspector.cancel(job)
         self._jobs.pop(job, None)
+        work = item.data(NAME, WORK)
+        if work:
+            with contextlib.suppress(OSError):
+                Path(work).unlink()
 
     def remove_selected(self):
         for item in self.tree.selectedItems():
             self._forget(item)
             self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
         self.state_changed.emit()
+        if not self.pending():
+            QTimer.singleShot(0, self._after_checks)
 
     def clear(self):
+        for item in self._items():
+            self._forget(item)
         self.inspector.cancel_all()
         self._jobs.clear()
         self.tree.clear()
@@ -315,18 +489,18 @@ class FileList(QFrame):
     def _hover_changed(self, item):
         self._timer.stop()
         self.popup.hide()
-        if item is not None and item.data(NAME, KIND) in PREVIEW_KINDS and item.data(NAME, LEVEL) == "ok":
+        if item is not None and item.data(NAME, KIND) in PREVIEW_KINDS and item.data(NAME, USABLE):
             self._timer.start()
 
     def _show_preview(self):
         item = self.tree.hover_item
         if item is None:
             return
-        path = item.data(NAME, PATH)
+        path = item.data(NAME, WORK) or item.data(NAME, PATH)
         if path in self._cache:
             self.popup.show_pixmap(self._cache[path])
         else:
-            self.loader.request(path, item.data(NAME, KIND), self.devicePixelRatioF())
+            self.loader.request(path, item.data(NAME, KIND), self.devicePixelRatioF(), item.data(NAME, PASSWORD) or "")
 
     def _preview_ready(self, path, image):
         pixmap = QPixmap.fromImage(image)
@@ -335,5 +509,5 @@ class FileList(QFrame):
         while len(self._cache) > PREVIEW_CACHE_SIZE:
             self._cache.popitem(last=False)
         item = self.tree.hover_item
-        if item is not None and item.data(NAME, PATH) == path:
+        if item is not None and (item.data(NAME, WORK) or item.data(NAME, PATH)) == path:
             self.popup.show_pixmap(pixmap)

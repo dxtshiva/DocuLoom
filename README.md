@@ -1,6 +1,6 @@
 # DocuLoom
 
-A Windows document suite. The first tool, **Merge**, combines PDFs, images, Office documents, and text files into a single PDF.
+A Windows document suite. **Merge** combines PDFs, images, Office documents, and text files into a single PDF. **Compress** makes smaller copies of them. **Convert** turns them into other formats.
 
 ## Supported files
 
@@ -23,7 +23,55 @@ Word, Excel, and PowerPoint files are converted with Microsoft Office when it is
 4. Adjust image and text page settings in the right panel.
 5. Click **Merge** once every file is checked, and choose where to save the PDF. A progress window shows the conversion and the pages being copied, then the result.
 
-Password-protected or unreadable files are flagged in the list and skipped. The theme can be changed under **View > Theme**.
+Unreadable files are flagged in the list and skipped. Signed and restricted PDFs are marked, with a warning before processing. The theme can be changed under **View > Theme**.
+
+Filled form fields keep their values in the merged file. Where two files use the same field names, the later file's fields are grouped under a new name.
+
+To shrink the merged file, choose a level under **Compression**.
+
+## Using Compress
+
+1. Add files.
+2. Choose a level: **Light** (300 DPI), **Balanced** (150 DPI), **Strong** (120 DPI), or **Custom**. A target size is optional.
+3. Under **Output**, choose **Keep format** or **Convert to PDF**. Keep format applies to images, `.docx`, `.xlsx`, and `.pptx`; `.doc`, `.xls`, `.ppt`, `.rtf`, and text files always become PDF.
+4. Click **Compress** and pick a folder. Each file gets a `_compressed` copy; originals are not changed.
+
+If a copy would not be smaller, nothing is saved. If the target size cannot be reached, you are asked whether to keep the result.
+
+In a PDF, only the pictures are changed. Each picture is resized to the chosen DPI, judged from the size it is drawn at, and saved as a JPEG at the chosen quality. Text, forms, bookmarks, and links are untouched. Very thin or small pictures, 1-bit scans, and CMYK pictures are left as they are, and a picture already at or below the target is not re-encoded. When large embedded fonts make up much of a PDF that has no form, Ghostscript also trims them.
+
+In a kept Office file only the pictures are resized and recompressed; text, video, audio, and vector drawings stay as they are. Signed Office files are left unchanged.
+
+## Using Convert
+
+1. Add files and pick the **Format**. Files that cannot become it are marked and skipped.
+2. Click **Convert** and pick a folder. Originals are not changed and existing files are not overwritten.
+
+| Input | Can become |
+|---|---|
+| PDF | JPG, PNG, TIFF, Word (`.docx`), text |
+| Images | PDF, JPG, PNG, TIFF, BMP |
+| `.doc` `.docx` `.rtf` | PDF, DOCX, DOC, RTF |
+| `.xls` `.xlsx` | PDF, XLSX, XLS, CSV |
+| `.ppt` `.pptx` | PDF, PPTX, PPT |
+| Text files | PDF |
+
+- PDF to images gives one picture per page, named `report_01.jpg`, at the chosen DPI. Double-click the **Pages** cell to convert only some pages.
+- PDF to Word is done by DocuLoom itself. It keeps paragraphs, headings, bold and italic, pictures, filled form values, and tables that have drawn lines. Columns are read one after the other. Lists become ordinary lines, fonts are replaced, drawings made of lines and shapes are not copied, and a scanned page becomes a picture, so check the result.
+- Excel to CSV gives one UTF-8 file per sheet, named `book_Sheet1.csv`. With LibreOffice, a sheet name holding `< > " |` cannot be exported.
+- **Protect output** applies to PDF results only.
+
+## Passwords
+
+A PDF that needs a password shows **Password needed**. After the files are checked, one window lists every such file with its own password box; **Use for all files** tries an accepted password on the others. Choose **Skip for now** to leave a file locked, and click its status to be asked again. Passwords are kept only while DocuLoom is open. Password-protected Office documents are not supported.
+
+To protect the result, tick **Require a password** under **Protect output** on either page and type the password twice. PDFs are encrypted with AES-256, and in Compress they are saved even when not smaller. Images kept in their own format are not protected. Without this option, the result made from a protected file has no password.
+
+While repairing, compressing, or before encrypting, unprotected working copies are written to the Windows temporary folder. They are removed when the step or batch ends, and repaired copies when their row is removed or the app closes.
+
+## Damaged files
+
+Each PDF is read through when it is added. One that cannot be opened shows **Needs repair**; one that opens but reports errors shows **Damaged**. Repair works on a copy and never changes the original, and the status then says **Repaired**, **Partly repaired** (pages or content were lost), **Looks blank**, or **Could not be repaired**. A **Damaged** file you do not repair can still be used as it is. Damage inside an image cannot always be detected, so check important results.
 
 ## Run from source
 
@@ -32,6 +80,7 @@ Requires Windows 10 or 11 and Python 3.14.
 ```powershell
 py -3.14 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
+.\fetch-ghostscript.ps1
 .venv\Scripts\python -m doculoom
 ```
 
@@ -64,7 +113,8 @@ This downloads the release files into `releases\v0.2.0\github` and checks them a
 
 ## Source layout
 
-- `src\doculoom\engine` converts files to PDF and merges them.
+- `src\doculoom\engine` converts, merges, compresses, and repairs files.
+- `vendor\ghostscript` holds the Ghostscript files fetched by `fetch-ghostscript.ps1` (not committed).
 - `src\doculoom\ui` holds the window: file list, options panel, progress popup, workers, theme.
 - `assets` holds the icon, file-type icons, and the Inter font. See `THIRD_PARTY_NOTICES.md`.
 

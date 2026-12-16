@@ -9,6 +9,7 @@ HOVER = "rgba(128, 128, 128, 0.14)"
 MUTED = "palette(placeholder-text)"
 
 STYLESHEET = f"""
+QScrollArea#panel, QScrollArea#panel > QWidget, QScrollArea#panel > QWidget > QWidget {{ background: transparent; border: none; }}
 QFrame#card {{ background: palette(base); border: 1px solid {HAIRLINE}; border-radius: 12px; }}
 QLabel#heading {{ font-weight: 500; }}
 QLabel#muted {{ color: {MUTED}; }}

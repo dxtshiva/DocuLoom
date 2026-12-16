@@ -1,29 +1,13 @@
-"""Side panel with the image, text, and output settings."""
+"""Settings cards for the Merge page."""
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFontComboBox, QFormLayout, QFrame, QLabel, QSpinBox, QVBoxLayout, QWidget,
-)
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFontComboBox, QSpinBox
 
 from doculoom import engine
+from doculoom.ui.compression_card import CompressionCard
+from doculoom.ui.sections import section
 
 MARGIN_RANGE = (0, 50)
 FONT_SIZE_RANGE = (6, 72)
-
-
-def _section(title):
-    card = QFrame()
-    card.setObjectName("card")
-    heading = QLabel(title)
-    heading.setObjectName("heading")
-    form = QFormLayout()
-    form.setHorizontalSpacing(12)
-    form.setVerticalSpacing(10)
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(16, 14, 16, 16)
-    layout.setSpacing(12)
-    layout.addWidget(heading)
-    layout.addLayout(form)
-    return card, form
 
 
 def _margin(value):
@@ -34,10 +18,11 @@ def _margin(value):
     return box
 
 
-class OptionsPanel(QWidget):
+class MergeOptions:
+    """Image, text, output, and compression settings for merging."""
+
     def __init__(self):
-        super().__init__()
-        images, form = _section("Images")
+        images, form = section("Images")
         self.image_size = QComboBox()
         for label, value in (("Original", "original"), ("A4", "A4"), ("Letter", "Letter")):
             self.image_size.addItem(label, value)
@@ -49,12 +34,14 @@ class OptionsPanel(QWidget):
         form.addRow("Page size", self.image_size)
         form.addRow("Margin", self.image_margin)
 
-        text, form = _section("Text files")
+        text, form = section("Text files")
         self.text_size = QComboBox()
         self.text_size.addItems(["A4", "Letter"])
         self.text_margin = _margin(15)
         self.text_font = QFontComboBox()
         self.text_font.setCurrentFont(QGuiApplication.font())
+        self.text_font.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.text_font.setMinimumContentsLength(10)
         self.text_pt = QSpinBox()
         self.text_pt.setRange(*FONT_SIZE_RANGE)
         self.text_pt.setSuffix(" pt")
@@ -64,18 +51,13 @@ class OptionsPanel(QWidget):
         form.addRow("Font", self.text_font)
         form.addRow("Size", self.text_pt)
 
-        output, form = _section("Output")
+        output, form = section("Output")
         self.bookmarks = QCheckBox("Bookmark per file")
         self.bookmarks.setChecked(True)
         form.addRow(self.bookmarks)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        for card in (images, text, output):
-            layout.addWidget(card)
-        layout.addStretch()
-        self.setFixedWidth(260)
+        self.compression = CompressionCard("Compression", include_off=True)
+        self.cards = (images, text, output, self.compression.frame)
 
     def options(self):
         return engine.Options(

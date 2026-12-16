@@ -16,7 +16,7 @@ $initFile = Join-Path $PSScriptRoot "src\doculoom\__init__.py"
 $init = [IO.File]::ReadAllText($initFile) -replace '__version__ = ".*"', "__version__ = `"$Version`""
 [IO.File]::WriteAllText($initFile, $init, $utf8)
 
-$last = git describe --tags --abbrev=0 2>$null
+$last = git tag --list "v*" --sort=-v:refname | Select-Object -First 1
 $range = if ($last) { "$last..HEAD" } else { "HEAD" }
 $notes = (git log $range --pretty=format:"- %s") -join "`n"
 $section = "## $Version - $(Get-Date -Format yyyy-MM-dd)`n`n$notes`n`n"

@@ -1,0 +1,276 @@
+"""Write a PDF's paragraphs, headings, tables, and pictures into a .docx file."""
+import io
+import re
+from collections import Counter
+from dataclasses import dataclass
+
+import pdfplumber
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt, RGBColor
+from pdfminer.layout import LTChar, LTContainer, LTImage, LTTextBox, LTTextLine
+
+from doculoom.engine.kinds import Cancelled, ConversionError
+
+# Characters Word cannot store, and placeholders for glyphs that have no text.
+UNUSABLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]|\(cid:\d+\)")
+PICTURE_DPI = 150
+SMALLEST_PICTURE = 10
+FULL_PAGE = 0.85
+NARROWEST_COLUMN = 0.35
+SIMPLIFIED = "Layout is simplified, so check the result"
+PICTURES_ONLY = "This PDF has no text, only pictures"
+
+
+@dataclass
+class Block:
+    """One paragraph, table, or picture, with its box in PDF coordinates."""
+
+    kind: str
+    box: tuple
+    data: object
+
+
+def _style(char):
+    """Return (bold, italic, size) of a character."""
+    name = char.fontname.lower()
+    return "bold" in name, "italic" in name or "oblique" in name, round(char.size * 2) / 2
+
+
+def _size(line):
+    return max((_style(char)[2] for char in line if isinstance(char, LTChar)), default=0)
+
+
+def _first_word_width(line):
+    chars = []
+    for char in line:
+        if isinstance(char, LTChar) and char.get_text().strip():
+            chars.append(char)
+        elif chars:
+            break
+    return chars[-1].x1 - chars[0].x0 if chars else 0
+
+
+def _paragraphs(lines, right):
+    """Split the lines of a text box where a line ends early or the text size changes."""
+    group = []
+    for line in lines:
+        if group:
+            previous = group[-1]
+            size = _size(previous)
+            ends_early = previous.x1 + _first_word_width(line) + size / 4 < right
+            if ends_early or abs(_size(line) - size) > 1:
+                yield group
+                group = []
+        group.append(line)
+    if group:
+        yield group
+
+
+def _column_edge(element, lines, page_width):
+    """Return the right edge of the column a text box sits in."""
+    column = [line.x1 for line in lines if abs(line.x0 - element.x0) < 3]
+    return max([element.x1, element.x0 + page_width * NARROWEST_COLUMN, *column])
+
+
+def _runs(lines):
+    """Join lines into [text, style] runs."""
+    runs = []
+    for line in lines:
+        if runs and not runs[-1][0].endswith(("-", " ")):
+            runs[-1][0] += " "
+        for char in line:
+            text = UNUSABLE.sub("", char.get_text().replace("\n", ""))
+            if isinstance(char, LTChar):
+                style = _style(char)
+                if runs and runs[-1][1] == style:
+                    runs[-1][0] += text
+                else:
+                    runs.append([text, style])
+            elif runs:
+                runs[-1][0] += text
+    if runs:
+        runs[-1][0] = runs[-1][0].rstrip()
+    return [run for run in runs if run[0]]
+
+
+def _walk(container):
+    for element in container:
+        if isinstance(element, (LTTextBox, LTImage)):
+            yield element
+        elif isinstance(element, LTContainer):
+            yield from _walk(element)
+
+
+def _inside(element, box):
+    x, y = (element.x0 + element.x1) / 2, (element.y0 + element.y1) / 2
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _place(blocks, block):
+    """Insert a table or picture before the first block that starts below it in the same column."""
+    for index, other in enumerate(blocks):
+        below = other.box[3] <= block.box[1] + 2
+        if below and other.box[0] < block.box[2] and block.box[0] < other.box[2]:
+            blocks.insert(index, block)
+            return
+    blocks.append(block)
+
+
+def _picture(page, box):
+    """Return the area of a page as PNG bytes, or None when too little of it is on the page.
+
+    box uses the layout's coordinates, which start at the bottom left of the page. Cropping uses
+    pdfplumber's, which count downwards and keep the origin of the page box.
+    """
+    height = page.layout.height
+    left, top = page.bbox[0], page.bbox[1]
+    x0, x1 = max(box[0], 0), min(box[2], page.width)
+    y0, y1 = max(box[1], 0), min(box[3], height)
+    if min(x1 - x0, y1 - y0) < SMALLEST_PICTURE:
+        return None
+    area = (left + x0, top + height - y1, left + x1, top + height - y0)
+    image = page.crop(area, strict=False).to_image(resolution=PICTURE_DPI).original
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _read_page(page):
+    """Return the blocks of a page in reading order."""
+    height = page.layout.height
+    left, origin = page.bbox[0], page.bbox[1]
+    elements = list(_walk(page.layout))
+    tables = []
+    for table in page.find_tables():
+        rows = table.extract()
+        if len(rows) > 1 and len(rows[0]) > 1:
+            x0, top, x1, bottom = table.bbox
+            box = (x0 - left, height - (bottom - origin), x1 - left, height - (top - origin))
+            tables.append(Block("table", box, rows))
+
+    boxes = []
+    for element in elements:
+        if isinstance(element, LTTextBox):
+            lines = [line for line in element if isinstance(line, LTTextLine) and line.get_text().strip()
+                     and not any(_inside(line, table.box) for table in tables)]
+            boxes.append((element, lines))
+    all_lines = [line for _, lines in boxes for line in lines]
+
+    blocks = []
+    for element, lines in boxes:
+        for group in _paragraphs(lines, _column_edge(element, all_lines, page.width)):
+            box = (min(line.x0 for line in group), min(line.y0 for line in group),
+                   max(line.x1 for line in group), max(line.y1 for line in group))
+            runs = _runs(group)
+            if runs:
+                blocks.append(Block("text", box, runs))
+    has_text = bool(blocks or tables)
+
+    for table in tables:
+        _place(blocks, table)
+    for element in elements:
+        if not isinstance(element, LTImage) or min(element.width, element.height) < SMALLEST_PICTURE:
+            continue
+        # A picture covering a page that also has text is the scan behind it.
+        if has_text and element.width * element.height > FULL_PAGE * page.width * height:
+            continue
+        box = (element.x0, element.y0, element.x1, element.y1)
+        data = _picture(page, box)
+        if data:
+            _place(blocks, Block("picture", box, data))
+    return blocks
+
+
+def _add_text(document, block, body_size, page_width):
+    size = max(style[2] for _, style in block.data)
+    length = sum(len(text) for text, _ in block.data)
+    level = 1 if size >= body_size * 1.5 else 2 if size >= body_size * 1.2 else 0
+    paragraph = document.add_heading(level=level) if level and length < 200 else document.add_paragraph()
+    for text, (bold, italic, run_size) in block.data:
+        run = paragraph.add_run(text)
+        run.bold, run.italic = bold or None, italic or None
+        run.font.size = Pt(run_size)
+        if paragraph.style.name.startswith("Heading"):
+            run.font.color.rgb = RGBColor(0, 0, 0)
+    x0, x1 = block.box[0], block.box[2]
+    if abs((x0 + x1) / 2 - page_width / 2) < page_width * 0.02 and x0 > page_width * 0.2:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    return paragraph
+
+
+def _add_table(document, rows):
+    table = document.add_table(rows=len(rows), cols=max(len(row) for row in rows), style="Table Grid")
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            table.cell(r, c).text = UNUSABLE.sub("", value or "")
+
+
+def _margin(margin, width):
+    """Return the margin, reduced on a narrow page."""
+    return min(margin, width * 0.15)
+
+
+def _set_page(section, width, height, margin):
+    section.page_width, section.page_height = Pt(width), Pt(height)
+    section.left_margin = section.right_margin = Pt(margin)
+    section.top_margin = section.bottom_margin = Pt(54)
+
+
+def _write(pages, out):
+    """Write (width, height, blocks) pages into a .docx file."""
+    sizes = Counter()
+    for _, _, blocks in pages:
+        for block in blocks:
+            if block.kind == "text":
+                for text, style in block.data:
+                    sizes[style[2]] += len(text)
+    body_size = sizes.most_common(1)[0][0] if sizes else 11
+    lefts = [block.box[0] for _, _, blocks in pages for block in blocks if block.kind == "text"]
+    margin = min(max(min(lefts, default=72), 36), 90)
+
+    document = Document()
+    normal = document.styles["Normal"]
+    normal.font.size = Pt(body_size)
+    normal.paragraph_format.space_after = Pt(6)
+    previous = None
+    for width, height, blocks in pages:
+        new_page = previous is not None
+        if previous != (width, height):
+            if new_page:
+                document.add_section()
+                new_page = False
+            _set_page(document.sections[-1], width, height, _margin(margin, width))
+        previous = (width, height)
+        for block in blocks:
+            if block.kind == "text":
+                paragraph = _add_text(document, block, body_size, width)
+            elif block.kind == "picture":
+                document.add_picture(io.BytesIO(block.data),
+                                     width=Pt(min(block.box[2] - block.box[0], width - 2 * _margin(margin, width))))
+                paragraph = document.paragraphs[-1]
+            else:
+                paragraph = document.add_paragraph() if new_page else None
+                _add_table(document, block.data)
+            if new_page:
+                paragraph.paragraph_format.page_break_before = True
+                new_page = False
+    document.save(out)
+
+
+def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False):
+    """Convert an unencrypted PDF and return a note about the result."""
+    pages = []
+    with pdfplumber.open(src, laparams={"all_texts": True}) as pdf:
+        for number, page in enumerate(pdf.pages, 1):
+            if cancelled():
+                raise Cancelled()
+            pages.append((page.width, page.height, _read_page(page)))
+            page.close()
+            if on_page:
+                on_page(number)
+    kinds = {block.kind for _, _, blocks in pages for block in blocks}
+    if not kinds:
+        raise ConversionError("No text found in this PDF")
+    _write(pages, out)
+    return PICTURES_ONLY if kinds == {"picture"} else SIMPLIFIED

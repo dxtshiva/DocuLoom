@@ -1,0 +1,90 @@
+"""The Convert page."""
+from pathlib import Path
+
+from PySide6.QtWidgets import QComboBox, QFileDialog, QSpinBox
+
+from doculoom.ui.compression_card import DPI_RANGE
+from doculoom.ui.merge_page import FilePage
+from doculoom.ui.options_panel import MergeOptions
+from doculoom.ui.progress_dialog import ProgressDialog, Summary
+from doculoom.ui.sections import section
+from doculoom.ui.workers import ConvertWorker
+
+FORMATS = (
+    ("PDF", "pdf"), ("JPG image", "jpg"), ("PNG image", "png"), ("TIFF image", "tiff"), ("BMP image", "bmp"),
+    ("Word (.docx)", "docx"), ("Word 97-2003 (.doc)", "doc"), ("Rich text (.rtf)", "rtf"),
+    ("Excel (.xlsx)", "xlsx"), ("Excel 97-2003 (.xls)", "xls"), ("CSV", "csv"),
+    ("PowerPoint (.pptx)", "pptx"), ("PowerPoint 97-2003 (.ppt)", "ppt"), ("Text (.txt)", "txt"),
+)
+PAGE_IMAGE_FORMATS = ("jpg", "png", "tiff")
+DEFAULT_DPI = 150
+
+
+class ConvertPage(FilePage):
+    mode = "convert"
+    action = "Convert"
+    protect_note = "Only PDF results are protected."
+
+    def __init__(self):
+        output, self._output_form = section("Output")
+        self.format = QComboBox()
+        self.format.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.format.setMinimumContentsLength(10)
+        for label, value in FORMATS:
+            self.format.addItem(label, value)
+        self.dpi = QSpinBox()
+        self.dpi.setRange(*DPI_RANGE)
+        self.dpi.setSuffix(" DPI")
+        self.dpi.setValue(DEFAULT_DPI)
+        self._output_form.addRow("Format", self.format)
+        self._output_form.addRow("Resolution", self.dpi)
+        self.settings = MergeOptions()
+        self.page_cards = self.settings.cards[:2]
+        super().__init__([output, *self.page_cards])
+        self.format.currentIndexChanged.connect(self._format_changed)
+        self._format_changed()
+
+    def _format_changed(self):
+        target = self.format.currentData()
+        for card in self.page_cards:
+            card.setVisible(target == "pdf")
+        self.protect.frame.setEnabled(target == "pdf")
+        self._output_form.setRowVisible(self.dpi, target in PAGE_IMAGE_FORMATS)
+        self.files.set_target(target)
+
+    def start(self):
+        if not self.confirm():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Save converted files in", str(self.last_dir))
+        if folder:
+            self.last_dir = Path(folder)
+            self.convert_dialog(Path(folder)).exec()
+
+    def convert_dialog(self, out_dir):
+        """Return the progress popup that converts the listed files into out_dir."""
+        left_out = [f"{name}: {status}" for name, status in self.files.unusable()]
+        worker = ConvertWorker(
+            self.files.entries(), out_dir, self.format.currentData(), self.settings.options(), self.protect.value(),
+            self.dpi.value(),
+        )
+
+        def summarize(outcome, dialog):
+            details, converted, written = list(left_out), 0, 0
+            for key, name, paths, note, reason in outcome.items:
+                if reason:
+                    self.files.set_outcome(key, reason, "error")
+                    details.append(f"{name}: {reason}")
+                    continue
+                converted += 1
+                written += len(paths)
+                self.files.set_outcome(key, "Saved", "ok")
+                if note:
+                    details.append(f"{name}: {note}")
+            total = len(outcome.items)
+            message = "No files were converted."
+            if converted:
+                message = f"Converted {converted} of {total} file(s) into {written} file(s) in {out_dir.name}."
+            title = "Conversion cancelled" if outcome.cancelled else "Conversion complete"
+            return Summary(title, message, details, reveal=out_dir if converted else None)
+
+        return ProgressDialog(self, worker, summarize, "Conversion")

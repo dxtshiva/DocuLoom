@@ -1,6 +1,7 @@
-"""Merge progress popup that turns into the result."""
+"""Progress popup that turns into the result."""
 import os
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QThread, QUrl
@@ -9,10 +10,17 @@ from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from doculoom.ui.workers import MergeWorker
-
 PROGRESS_PAGE, RESULT_PAGE = 0, 1
 DIALOG_WIDTH = 480
+
+
+@dataclass
+class Summary:
+    title: str
+    message: str
+    details: list = field(default_factory=list)
+    open_path: Path | None = None
+    reveal: Path | None = None
 
 
 def _label(text="", name=None, wrap=False):
@@ -23,12 +31,25 @@ def _label(text="", name=None, wrap=False):
     return label
 
 
+def reveal_in_explorer(path):
+    """Open a folder, or select a file in its folder."""
+    path = Path(path)
+    if path.is_dir():
+        os.startfile(path)
+    else:
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+
+
 class ProgressDialog(QDialog):
-    def __init__(self, parent, sources, out_path, opts):
+    """Runs a worker on a thread and shows the summary that summarize(outcome, dialog) returns."""
+
+    def __init__(self, parent, worker, summarize, title):
         super().__init__(parent)
-        self.out_path = Path(out_path)
+        self.summarize = summarize
+        self.summary = None
         self.running = False
-        self.setWindowTitle("Merge")
+        self._files = None
+        self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumWidth(DIALOG_WIDTH)
 
@@ -59,10 +80,10 @@ class ProgressDialog(QDialog):
         self.folder_button = QPushButton("Show in folder")
         self.close_button = QPushButton("Close")
         self.close_button.setObjectName("primary")
-        self.open_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_path))))
-        self.folder_button.clicked.connect(
-            lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(self.out_path)])
+        self.open_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.summary.open_path)))
         )
+        self.folder_button.clicked.connect(lambda: reveal_in_explorer(self.summary.reveal))
         self.close_button.clicked.connect(self.accept)
         actions = QHBoxLayout()
         actions.addStretch()
@@ -84,7 +105,7 @@ class ProgressDialog(QDialog):
         outer.addWidget(self.pages)
 
         self.thread = QThread(self)
-        self.worker = MergeWorker(sources, out_path, opts)
+        self.worker = worker
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self._on_progress)
@@ -92,9 +113,12 @@ class ProgressDialog(QDialog):
         self.worker.failed.connect(self._on_failed)
         self.worker.cancelled.connect(self._on_cancelled)
 
-    def exec(self):
+    def start(self):
         self.running = True
         self.thread.start()
+
+    def exec(self):
+        self.start()
         return super().exec()
 
     def reject(self):
@@ -110,41 +134,50 @@ class ProgressDialog(QDialog):
         self.thread.quit()
         self.thread.wait()
 
+    def _set_bar(self, done, total):
+        self.bar.setRange(0, max(total, 1))
+        self.bar.setValue(done)
+
     def _on_progress(self, stage, done, total, label):
         self.detail.setText(label)
         if stage == "convert":
             self.stage.setText("Converting files")
-            self.bar.setRange(0, max(total, 1))
-            self.bar.setValue(done)
+            self._set_bar(done, total)
             self.counter.setText(f"File {min(done + 1, total)} of {total}" if done < total else "Preparing pages")
-        elif stage == "copy":
-            self.stage.setText("Merging pages")
-            self.bar.setRange(0, max(total, 1))
-            self.bar.setValue(done)
+        elif stage == "file":
+            self._files = (done + 1, total)
+            self.stage.setText(f"{self.worker.verb} file {done + 1} of {total}")
+            self.bar.setRange(0, 0)
+            self.counter.setText("Working")
+        elif stage in ("copy", "compress"):
+            if stage == "copy":
+                self.stage.setText("Merging pages")
+            elif not self._files:
+                self.stage.setText("Compressing")
+            self._set_bar(done, total)
             self.counter.setText(f"{done * 100 // max(total, 1)}% – page {done} of {total}")
         else:
             self.stage.setText("Saving")
             self.bar.setRange(0, 0)
             self.counter.setText("Writing the PDF")
 
-    def _show_result(self, title, message, skipped=(), success=False):
-        self._stop_thread()
-        self.title.setText(title)
-        self.message.setText(message)
-        self.details.setVisible(bool(skipped))
-        self.details.setPlainText("\n".join(f"{name}: {reason}" for name, reason in skipped))
-        self.open_button.setVisible(success)
-        self.folder_button.setVisible(success)
+    def _show(self, summary):
+        self.summary = summary
+        self.title.setText(summary.title)
+        self.message.setText(summary.message)
+        self.details.setVisible(bool(summary.details))
+        self.details.setPlainText("\n".join(summary.details))
+        self.open_button.setVisible(summary.open_path is not None)
+        self.folder_button.setVisible(summary.reveal is not None)
         self.pages.setCurrentIndex(RESULT_PAGE)
 
-    def _on_done(self, result):
-        message = f"Merged {result.pages} pages into {self.out_path.name}."
-        if result.skipped:
-            message += f" {len(result.skipped)} file(s) were skipped:"
-        self._show_result("Merge complete", message, result.skipped, success=True)
+    def _on_done(self, outcome):
+        self._stop_thread()
+        self._show(self.summarize(outcome, self))
 
     def _on_failed(self, message):
-        self._show_result("Merge failed", message)
+        self._stop_thread()
+        self._show(Summary(f"{self.windowTitle()} failed", message))
 
     def _on_cancelled(self):
         self._stop_thread()

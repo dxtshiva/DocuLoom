@@ -8,8 +8,9 @@ NEEDED = (
     "pyside6/plugins/imageformats/qgif.dll",
     "pyside6/plugins/imageformats/qtiff.dll",
     "pyside6/plugins/platforms/qwindows.dll",
-    "pyside6/qt6pdf.dll",
     "pyside6/qt6svg.dll",
+    "ghostscript/gswin64c.exe",
+    "ghostscript/gsdll64.dll",
 )
 
 

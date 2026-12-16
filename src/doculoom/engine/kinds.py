@@ -7,6 +7,7 @@ WORD_EXT = {".doc", ".docx", ".rtf"}
 EXCEL_EXT = {".xls", ".xlsx"}
 POWERPOINT_EXT = {".ppt", ".pptx"}
 OFFICE_EXT = WORD_EXT | EXCEL_EXT | POWERPOINT_EXT
+OOXML_EXT = {".docx", ".xlsx", ".pptx"}
 TEXT_EXT = {".txt", ".md", ".html", ".htm", ".csv"}
 SUPPORTED_EXT = {".pdf"} | IMAGE_EXT | OFFICE_EXT | TEXT_EXT
 MAX_TIFF_PAGES = 500
@@ -28,6 +29,16 @@ class Cancelled(Exception):
 class Source:
     path: Path
     pages: str = ""
+    origin: Path | None = None
+    password: str = field(default="", repr=False)
+
+
+@dataclass
+class Compression:
+    dpi: int
+    quality: int
+    target_bytes: int = 0
+    image_output: str = "keep"
 
 
 @dataclass
@@ -39,6 +50,16 @@ class Options:
     text_font: str = ""
     text_pt: int = 10
     bookmarks: bool = True
+
+
+@dataclass
+class CompressResult:
+    name: str
+    original_size: int
+    size: int = 0
+    status: str = "unchanged"
+    staged: Path | None = None
+    destination: Path | None = None
 
 
 @dataclass

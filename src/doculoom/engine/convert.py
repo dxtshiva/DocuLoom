@@ -1,0 +1,195 @@
+"""Convert a file into another format."""
+import re
+import shutil
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+from doculoom.engine import ghostscript
+from doculoom.engine.images import _flatten
+from doculoom.engine.kinds import (
+    EXCEL_EXT, MAX_TIFF_PAGES, POWERPOINT_EXT, WORD_EXT, ConversionError, Options, Source, classify,
+)
+from doculoom.engine.merge import merge, to_pdf
+from doculoom.engine.office import convert_office
+from doculoom.engine.pages import open_pdf, parse_pages
+from doculoom.engine.protect import save_output, unique_path
+from doculoom.engine.word import pdf_to_docx
+
+IMAGE_TARGETS = ("jpg", "png", "tiff", "bmp")
+SAME_FORMAT = {"jpeg": "jpg", "tif": "tiff", "htm": "html"}
+# Each entry is (file extension, Ghostscript options).
+PAGE_DEVICES = {
+    "jpg": ("jpg", ["-sDEVICE=jpeg", "-dJPEGQ=90"]),
+    "png": ("png", ["-sDEVICE=png16m"]),
+    "tiff": ("tif", ["-sDEVICE=tiff24nc", "-sCompression=lzw"]),
+}
+
+
+# Each entry is (file extension, Pillow format, save options).
+IMAGE_SAVES = {
+    "jpg": ("jpg", "JPEG", {"quality": 90, "optimize": True}),
+    "png": ("png", "PNG", {"optimize": True}),
+    "tiff": ("tif", "TIFF", {"compression": "tiff_lzw"}),
+    "bmp": ("bmp", "BMP", {}),
+}
+
+
+def targets(path):
+    """Return the formats a file can be converted to."""
+    path = Path(path)
+    ext = path.suffix.lower()
+    kind = classify(path)
+    if kind == "pdf":
+        return {"jpg", "png", "tiff", "docx", "txt"}
+    if kind == "image":
+        return {"pdf", *IMAGE_TARGETS}
+    if ext in WORD_EXT:
+        return {"pdf", "docx", "doc", "rtf"}
+    if ext in EXCEL_EXT:
+        return {"pdf", "xlsx", "xls", "csv"}
+    if ext in POWERPOINT_EXT:
+        return {"pdf", "pptx", "ppt"}
+    return {"pdf"} if kind == "text" else set()
+
+
+def why_not(path, target):
+    """Return why a file cannot be converted to the target, or an empty string."""
+    ext = Path(path).suffix.lower()[1:]
+    if SAME_FORMAT.get(ext, ext) == target:
+        return f"Already {target.upper()}"
+    return "" if target in targets(path) else f"Cannot become {target.upper()}"
+
+
+def _chosen_pages(source, folder, cancelled):
+    """Return a PDF to read and the zero-based page numbers it holds.
+
+    A page range or encryption is applied to a plain copy in folder.
+    """
+    reader = open_pdf(source.path, source.password)
+    pages = parse_pages(source.pages, len(reader.pages))
+    if not source.pages.strip() and not reader.is_encrypted:
+        return Path(source.path), pages
+    copy = folder / "pages.pdf"
+    merge([Source(source.path, source.pages, password=source.password)], copy, Options(bookmarks=False),
+          cancelled=cancelled)
+    return copy, pages
+
+
+def _page_pictures(source, stem, target, folder, dpi, on_page, cancelled):
+    """Render each chosen page and return (file, name) pairs."""
+    pdf, pages = _chosen_pages(source, folder, cancelled)
+    suffix, device = PAGE_DEVICES[target]
+    ghostscript.run(
+        [*device, f"-r{dpi}", "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-dUseCropBox",
+         f"-sOutputFile={folder / 'page%d'}.{suffix}"], pdf, on_page=on_page, cancelled=cancelled)
+    width = max(2, len(str(max(pages) + 1)))
+    return [(folder / f"page{index}.{suffix}", f"{stem}_{page + 1:0{width}d}.{suffix}")
+            for index, page in enumerate(pages, 1)]
+
+
+def _text(source, stem, folder, on_page, cancelled):
+    """Extract the text of the chosen pages."""
+    pdf, _ = _chosen_pages(source, folder, cancelled)
+    out = folder / "text.txt"
+    ghostscript.run(["-sDEVICE=txtwrite", f"-sOutputFile={out}"], pdf, on_page=on_page, cancelled=cancelled)
+    if not out.read_bytes().strip():
+        raise ConversionError("No text found in this PDF")
+    return [(out, f"{stem}.txt")]
+
+
+def _for_target(frame, target):
+    """Return the frame in a colour mode the target format can hold."""
+    if target in ("jpg", "bmp") and frame.mode not in ("RGB", "L"):
+        if frame.mode.startswith("I"):
+            return frame.convert("I").point(lambda value: value * (1 / 256)).convert("L")
+        return _flatten(frame)
+    if target == "png" and frame.mode == "CMYK":
+        return frame.convert("RGB")
+    return frame
+
+
+def _picture(source, stem, target, folder):
+    """Save an image in another format, one file per TIFF page."""
+    with Image.open(source.path) as image:
+        count = getattr(image, "n_frames", 1) if image.format == "TIFF" else 1
+        if count > MAX_TIFF_PAGES:
+            raise ConversionError(f"TIFF has more than {MAX_TIFF_PAGES} pages")
+        info = {key: image.info[key] for key in ("dpi", "icc_profile") if image.info.get(key)}
+        frames = []
+        for index in range(count):
+            image.seek(index)
+            frames.append(ImageOps.exif_transpose(image.copy()))
+    suffix, kind, options = IMAGE_SAVES[target]
+    staged = []
+    for number, frame in enumerate(frames, 1):
+        converted = _for_target(frame, target)
+        extra = dict(info, **options)
+        if frame.mode == "CMYK" and converted.mode != "CMYK":
+            extra.pop("icc_profile", None)
+        out = folder / f"picture{number}.{suffix}"
+        converted.save(out, kind, **extra)
+        staged.append((out, f"{stem}.{suffix}" if count == 1 else f"{stem}_{number:02}.{suffix}"))
+    return staged
+
+
+def _flattened(pdf, folder, cancelled):
+    """Return a PDF with form values, stamps, and text notes drawn into the page content."""
+    drawn = ("/Widget", "/FreeText", "/Stamp")
+    if not any(note.get_object().get("/Subtype") in drawn
+               for page in open_pdf(pdf).pages for note in page.get("/Annots", [])):
+        return pdf
+    out = folder / "flat.pdf"
+    ghostscript.run(["-sDEVICE=pdfwrite", "-dPreserveAnnots=false", *ghostscript.LOSSLESS_IMAGES,
+                     f"-sOutputFile={out}"], pdf, cancelled=cancelled)
+    return out
+
+
+def _word_document(source, stem, folder, on_page, cancelled):
+    """Make a .docx from a PDF and return (file, name) pairs and a note."""
+    pdf, _ = _chosen_pages(source, folder, cancelled)
+    out = folder / "layout.docx"
+    note = pdf_to_docx(_flattened(pdf, folder, cancelled), out, on_page, cancelled)
+    return [(out, f"{stem}.docx")], note
+
+
+def _office(source, stem, target, folder):
+    """Save an Office file in another format."""
+    staged = []
+    for path, sheet in convert_office(Path(source.path).resolve(), folder, target):
+        suffix = "" if sheet is None else "_" + re.sub(r'[<>:"/\\|?*]', "_", sheet)
+        staged.append((path, f"{stem}{suffix}.{target}"))
+    return staged
+
+
+def convert_file(source, out_dir, target, work, opts=None, output_password="", dpi=150, on_page=None,
+                 cancelled=lambda: False):
+    """Convert one source into out_dir and return the files written and a note about them.
+
+    output_password protects a PDF result. dpi applies to pictures of PDF pages.
+    """
+    original = source.origin or source.path
+    folder = Path(tempfile.mkdtemp(dir=work))
+    note = ""
+    try:
+        if target == "pdf":
+            staged = [(to_pdf(source.path, folder, opts or Options()), f"{original.stem}.pdf")]
+        elif classify(source.path) == "office":
+            staged = _office(source, original.stem, target, folder)
+        elif classify(source.path) == "image":
+            staged = _picture(source, original.stem, target, folder)
+        elif target == "docx":
+            staged, note = _word_document(source, original.stem, folder, on_page, cancelled)
+        elif target in PAGE_DEVICES:
+            staged = _page_pictures(source, original.stem, target, folder, dpi, on_page, cancelled)
+        else:
+            staged = _text(source, original.stem, folder, on_page, cancelled)
+        written = []
+        for path, name in staged:
+            destination = unique_path(Path(out_dir) / name)
+            save_output(path, destination, output_password if target == "pdf" else "")
+            written.append(destination)
+        return written, note
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)

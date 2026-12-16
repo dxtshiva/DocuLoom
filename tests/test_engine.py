@@ -4,10 +4,11 @@ import pytest
 import win32com.client
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject
 
 from doculoom.engine import office
 from doculoom.engine.kinds import MAX_TIFF_PAGES
-from doculoom.engine import Cancelled, ConversionError, Options, PasswordError, Source, classify, inspect, merge, parse_pages
+from doculoom.engine import Cancelled, ConversionError, Options, PasswordError, Source, classify, inspect, merge, parse_pages, pdf_features
 
 
 def merge_skipped(*args, **kwargs):
@@ -252,3 +253,56 @@ def test_stuck_office_conversion_times_out(monkeypatch, tmp_path):
     worker.join(20)
     assert "Timed out" in result["error"]
     assert killed == [4242]
+
+
+def form_pdf(path, value, pages=1, signed=False):
+    writer = PdfWriter()
+    fields = ArrayObject()
+    for number in range(pages):
+        page = writer.add_blank_page(200, 200)
+        widget = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"), NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Sig" if signed else "/Tx"),
+            NameObject("/T"): TextStringObject(f"field{number}"),
+            NameObject("/V"): DictionaryObject() if signed else TextStringObject(f"{value}{number}"),
+            NameObject("/Rect"): ArrayObject([FloatObject(x) for x in (10, 10, 190, 40)]),
+        })
+        reference = writer._add_object(widget)
+        page[NameObject("/Annots")] = ArrayObject([reference])
+        fields.append(reference)
+    acro = DictionaryObject({NameObject("/Fields"): fields})
+    if signed:
+        acro[NameObject("/SigFlags")] = NumberObject(3)
+    writer.root_object[NameObject("/AcroForm")] = acro
+    writer.write(path)
+    return path
+
+
+def filled(path):
+    reader = PdfReader(path)
+    values = [str(field["/V"]) for field in (reader.get_fields() or {}).values() if "/V" in field]
+    return sorted(values), sum(len(page.get("/Annots", [])) for page in reader.pages)
+
+
+def test_merge_keeps_filled_values_of_copies_of_one_form(tmp_path):
+    a = form_pdf(tmp_path / "a.pdf", "first", pages=2)
+    b = form_pdf(tmp_path / "b.pdf", "second", pages=2)
+    out = tmp_path / "out.pdf"
+    merge([Source(a), Source(b, "2")], out)
+    assert filled(out) == (["first0", "first1", "second1"], 3)
+    assert titles(PdfReader(out)) == ["a", "b"]
+
+
+def test_merge_keeps_values_on_repeated_pages(tmp_path):
+    a = form_pdf(tmp_path / "a.pdf", "kept")
+    out = tmp_path / "out.pdf"
+    merge([Source(a, "1,1")], out)
+    assert filled(out) == (["kept0", "kept0"], 2)
+
+
+def test_merge_does_not_carry_signatures_over(tmp_path):
+    a = form_pdf(tmp_path / "a.pdf", "", signed=True)
+    out = tmp_path / "out.pdf"
+    merge([Source(a)], out)
+    assert pdf_features(out) == set()
+    assert len(PdfReader(out).pages[0]["/Annots"]) == 1

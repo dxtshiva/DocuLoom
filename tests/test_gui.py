@@ -6,7 +6,7 @@ from doculoom import engine
 from doculoom.ui import file_list
 from doculoom.ui.file_list import LEVEL, NAME, PAGES_COLUMN, STATUS, FileList
 from doculoom.ui.main_window import MergePage
-from doculoom.ui.progress_dialog import RESULT_PAGE, ProgressDialog
+from doculoom.ui.progress_dialog import RESULT_PAGE
 
 
 def make_pdf(path, pages, password=None):
@@ -54,7 +54,7 @@ def test_rows_appear_at_once_then_are_checked(tmp_path):
     wait_until(lambda: files.pending() == 0)
 
     assert [row(files, i).text(STATUS) for i in range(5)] == [
-        "Ready", "Password protected", "Ready", "Converted on merge", "Unsupported file type",
+        "Ready", "Password needed", "Ready", "Converted on merge", "Unsupported file type",
     ]
     assert [row(files, i).text(PAGES_COLUMN) for i in range(5)] == ["3", "–", "1", "–", "–"]
     assert row(files, 4).data(NAME, LEVEL) == "error"
@@ -101,12 +101,23 @@ def test_merge_page_gates_merge_until_checked(tmp_path):
     pdf = tmp_path / "a.pdf"
     make_pdf(pdf, 1)
     page = MergePage()
-    assert not page.merge_button.isEnabled()
+    assert not page.action_button.isEnabled()
     page.files.add_files([str(pdf)])
-    assert not page.merge_button.isEnabled()
+    assert not page.action_button.isEnabled()
     assert "Checking" in page.note.text()
     wait_until(lambda: page.files.pending() == 0)
-    assert page.merge_button.isEnabled()
+    assert page.action_button.isEnabled()
+
+
+def run_dialog(dialog):
+    dialog.start()
+    wait_until(lambda: dialog.pages.currentIndex() == RESULT_PAGE)
+
+
+def add_and_wait(page, paths):
+    page.files.ask_repair = lambda parent, names: [False] * len(names)
+    page.files.add_files([str(p) for p in paths])
+    wait_until(lambda: page.files.pending() == 0)
 
 
 def test_progress_dialog_merges_and_shows_result(tmp_path):
@@ -118,11 +129,10 @@ def test_progress_dialog_merges_and_shows_result(tmp_path):
     bad.write_bytes(b"x")
     out = tmp_path / "out.pdf"
 
-    sources = [engine.Source(p) for p in (pdf, png, bad)]
-    dialog = ProgressDialog(None, sources, out, engine.Options())
-    dialog.running = True
-    dialog.thread.start()
-    wait_until(lambda: dialog.pages.currentIndex() == RESULT_PAGE)
+    page = MergePage()
+    add_and_wait(page, [pdf, png, bad])
+    dialog = page.merge_dialog(out, None)
+    run_dialog(dialog)
 
     assert dialog.title.text() == "Merge complete"
     assert "4 pages" in dialog.message.text()
@@ -131,12 +141,13 @@ def test_progress_dialog_merges_and_shows_result(tmp_path):
 
 
 def test_progress_dialog_reports_failure(tmp_path):
-    bad = tmp_path / "d.zip"
-    bad.write_bytes(b"x")
-    dialog = ProgressDialog(None, [engine.Source(bad)], tmp_path / "out.pdf", engine.Options())
-    dialog.running = True
-    dialog.thread.start()
-    wait_until(lambda: dialog.pages.currentIndex() == RESULT_PAGE)
+    pdf = tmp_path / "a.pdf"
+    make_pdf(pdf, 1)
+    page = MergePage()
+    add_and_wait(page, [pdf])
+    pdf.write_bytes(b"gone")
+    dialog = page.merge_dialog(tmp_path / "out.pdf", None)
+    run_dialog(dialog)
     assert dialog.title.text() == "Merge failed"
     assert not dialog.open_button.isVisibleTo(dialog)
 

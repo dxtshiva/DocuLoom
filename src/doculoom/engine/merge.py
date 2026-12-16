@@ -1,14 +1,17 @@
 """Convert sources to PDF and merge them into one file."""
+import itertools
 import os
 import tempfile
 from pathlib import Path
 
 from pypdf import PdfWriter
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject
 
 from doculoom.engine.images import image_to_pdf
 from doculoom.engine.kinds import Cancelled, ConversionError, MergeResult, Options, classify
 from doculoom.engine.office import office_to_pdf
 from doculoom.engine.pages import open_pdf, parse_pages
+from doculoom.engine.protect import encrypt
 from doculoom.engine.text import text_to_pdf
 
 
@@ -31,8 +34,59 @@ def to_pdf(src, workdir, opts):
     return out
 
 
-def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False):
-    """Merge sources into out_path and return a MergeResult.
+class _Writer(PdfWriter):
+    """PdfWriter that calls on_page after each page it adds."""
+
+    on_page = None
+
+    def add_page(self, page, excluded_keys=()):
+        added = super().add_page(page, excluded_keys)
+        if self.on_page:
+            self.on_page()
+        return added
+
+
+def _runs(pages):
+    """Split a page list into runs that hold each page only once."""
+    run = []
+    for page in pages:
+        if page in run:
+            yield run
+            run = []
+        run.append(page)
+    if run:
+        yield run
+
+
+def _prepare_form(reader, names):
+    """Ready a file's form for copying and return whether viewers must redraw its fields.
+
+    Signature and XFA entries are left out. A form whose field names are already
+    in names is grouped under a new name, and names is updated.
+    """
+    acro = reader.root_object.get("/AcroForm")
+    acro = None if acro is None else acro.get_object()
+    if not isinstance(acro, DictionaryObject):
+        return False
+    for key in ("/SigFlags", "/XFA"):
+        acro.pop(key, None)
+    listed = acro.get("/Fields", ArrayObject()).get_object()
+    fields = ArrayObject(
+        field for field in (listed if isinstance(listed, ArrayObject) else [])
+        if isinstance(field.get_object(), DictionaryObject) and field.get_object().get("/FT") != "/Sig"
+    )
+    acro[NameObject("/Fields")] = fields
+    own = {str(field.get_object().get("/T")) for field in fields}
+    if own & names:
+        label = next(f"file{n}" for n in itertools.count(2) if f"file{n}" not in names)
+        reader.add_form_topname(label)
+        own = {label}
+    names |= own
+    return bool(acro.get("/NeedAppearances"))
+
+
+def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, password=""):
+    """Merge sources into out_path and return a MergeResult. A password encrypts the output.
 
     progress(stage, done, total, label) is called with stage "convert" (files),
     "copy" (pages), and "write" (saving the output).
@@ -46,33 +100,44 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False):
         for index, source in enumerate(sources):
             if cancelled():
                 raise Cancelled()
-            report("convert", index, len(sources), source.path.name)
+            original = source.origin or source.path
+            report("convert", index, len(sources), original.name)
             try:
                 pdf = to_pdf(source.path, Path(tmp), opts)
-                pages = parse_pages(source.pages, len(open_pdf(pdf).pages))
-                plan.append((pdf, pages, source.path))
+                pages = parse_pages(source.pages, len(open_pdf(pdf, source.password).pages))
+                plan.append((pdf, pages, original, source.password))
             except (ConversionError, ValueError) as exc:
-                skipped.append((source.path.name, str(exc)))
+                skipped.append((original.name, str(exc)))
             except Exception:
-                skipped.append((source.path.name, "Unreadable file"))
+                skipped.append((original.name, "Unreadable file"))
         report("convert", len(sources), len(sources), "")
 
-        total = sum(len(pages) for _, pages, _ in plan)
+        total = sum(len(pages) for _, pages, _, _ in plan)
         if not total:
             raise ConversionError("No pages to merge")
-        writer = PdfWriter()
-        for pdf, pages, original in plan:
-            reader = open_pdf(pdf)
+        writer = _Writer()
+        names, redraw = set(), False
+
+        def page_added():
+            if cancelled():
+                raise Cancelled()
+            report("copy", len(writer.pages), total, original.name)
+
+        writer.on_page = page_added
+        for pdf, pages, original, source_password in plan:
             start = len(writer.pages)
-            for page in pages:
-                if cancelled():
-                    raise Cancelled()
-                writer.add_page(reader.pages[page])
-                report("copy", len(writer.pages), total, original.name)
+            for run in _runs(pages):
+                reader = open_pdf(pdf, source_password)
+                redraw = _prepare_form(reader, names) or redraw
+                writer.append(reader, pages=run, import_outline=False)
             if opts.bookmarks and pages:
                 writer.add_outline_item(title=original.stem, page_number=start)
+        if redraw:
+            writer.set_need_appearances_writer(True)
 
         report("write", total, total, out_path.name)
+        if password:
+            encrypt(writer, password)
         part = out_path.with_name(out_path.name + ".part")
         try:
             with open(part, "wb") as handle:

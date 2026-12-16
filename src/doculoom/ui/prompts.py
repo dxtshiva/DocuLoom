@@ -1,0 +1,209 @@
+"""Questions asked before or after processing files."""
+from PySide6.QtCore import Qt, QThreadPool, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
+
+from doculoom import engine, palette
+
+
+def format_size(size):
+    """Return a byte count as KB or MB."""
+    return f"{size / 1_000_000:.2f} MB" if size >= 1_000_000 else f"{max(size / 1000, 0.1):.0f} KB"
+
+
+def warn(parent, title, text):
+    """Show a warning with an OK button."""
+    QMessageBox.warning(parent, title, text)
+
+
+def ask_repair(parent, names):
+    """Ask which damaged or restricted PDFs to repair and return one flag per name."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Repair files")
+    dialog.setMinimumWidth(460)
+    message = QLabel("These PDFs are damaged or restricted. Repair creates a clean working copy; "
+                     "your original files are not changed.")
+    message.setWordWrap(True)
+    boxes = [QCheckBox(name) for name in names]
+    holder = QWidget()
+    rows = QVBoxLayout(holder)
+    for box in boxes:
+        box.setChecked(True)
+        rows.addWidget(box)
+    rows.addStretch()
+    scroll = QScrollArea()
+    scroll.setWidget(holder)
+    scroll.setWidgetResizable(True)
+    scroll.setMaximumHeight(220)
+    repair = QPushButton("Repair selected")
+    repair.setObjectName("primary")
+    later = QPushButton("Not now")
+    repair.clicked.connect(dialog.accept)
+    later.clicked.connect(dialog.reject)
+    buttons = QHBoxLayout()
+    buttons.addStretch()
+    buttons.addWidget(later)
+    buttons.addWidget(repair)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 22, 24, 20)
+    layout.setSpacing(12)
+    layout.addWidget(message)
+    layout.addWidget(scroll)
+    layout.addLayout(buttons)
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    return [accepted and box.isChecked() for box in boxes]
+
+
+class PasswordDialog(QDialog):
+    """One password box per protected file. passwords holds each accepted password, else None."""
+
+    _checked = Signal(int, str, bool)
+
+    def __init__(self, parent, files):
+        super().__init__(parent)
+        self.setWindowTitle("Enter passwords")
+        self.setMinimumWidth(460)
+        self.files = files
+        self.passwords = [None] * len(files)
+        self.fields, self.errors = [], []
+        self._waiting = 0
+        self._pool = QThreadPool(self)
+        self._checked.connect(self._result)
+
+        message = QLabel("These PDFs need a password to open. Passwords are kept only while DocuLoom is open.")
+        message.setWordWrap(True)
+        holder = QWidget()
+        rows = QVBoxLayout(holder)
+        rows.setSpacing(14)
+        for name, _ in files:
+            label = QLabel(name)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            field = QLineEdit()
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            field.setAccessibleName(f"Password for {name}")
+            error = QLabel()
+            block = QVBoxLayout()
+            block.setSpacing(4)
+            for widget in (label, field, error):
+                block.addWidget(widget)
+            rows.addLayout(block)
+            self.fields.append(field)
+            self.errors.append(error)
+        rows.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidget(holder)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(min(110 * len(files), 280))
+
+        self.use_all = QCheckBox("Use for all files")
+        self.reveal = QCheckBox("Show passwords")
+        self.reveal.toggled.connect(self._reveal)
+        skip = QPushButton("Skip for now")
+        skip.setAutoDefault(False)
+        skip.clicked.connect(self.reject)
+        self.unlock_button = QPushButton("Unlock")
+        self.unlock_button.setObjectName("primary")
+        self.unlock_button.setDefault(True)
+        self.unlock_button.clicked.connect(self._unlock)
+        options = QHBoxLayout()
+        options.addWidget(self.use_all)
+        options.addWidget(self.reveal)
+        options.addStretch()
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(skip)
+        buttons.addWidget(self.unlock_button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(message)
+        layout.addWidget(scroll)
+        layout.addLayout(options)
+        layout.addLayout(buttons)
+        if files:
+            self.fields[0].setFocus()
+
+    def _reveal(self, shown):
+        mode = QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
+        for field in self.fields:
+            field.setEchoMode(mode)
+
+    def _say(self, index, text, level=None):
+        label = self.errors[index]
+        label.setText(text)
+        if level:
+            dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+            label.setStyleSheet(f"color: {palette.STATUS_COLOURS[level][1 if dark else 0]};")
+
+    def _try(self, index, password):
+        path = self.files[index][1]
+        self._waiting += 1
+        self.unlock_button.setEnabled(False)
+        self._pool.start(lambda: self._checked.emit(index, password, engine.accepts_password(path, password)))
+
+    def _unlock(self):
+        for index, field in enumerate(self.fields):
+            if self.passwords[index] is None and field.text():
+                self._say(index, "")
+                self._try(index, field.text())
+
+    def _result(self, index, password, accepted):
+        self._waiting -= 1
+        if self.passwords[index] is None:
+            if accepted:
+                self.passwords[index] = password
+                self.fields[index].setEnabled(False)
+                self._say(index, "Unlocked", "ok")
+                if self.use_all.isChecked():
+                    for other, known in enumerate(self.passwords):
+                        if known is None:
+                            self._try(other, password)
+            elif password == self.fields[index].text():
+                self._say(index, "Wrong password", "error")
+        if not self._waiting:
+            self.unlock_button.setEnabled(True)
+            if all(known is not None for known in self.passwords):
+                self.accept()
+
+
+def ask_passwords(parent, files):
+    """Ask for the passwords of (name, path) pairs and return one password or None per file."""
+    dialog = PasswordDialog(parent, files)
+    dialog.exec()
+    passwords = dialog.passwords
+    dialog.deleteLater()
+    return passwords
+
+
+def confirm_risks(parent, signed, restricted):
+    """Warn about signed and restricted files and return whether to continue."""
+    lines = []
+    if signed:
+        lines.append(f"{len(signed)} file(s) are digitally signed. The result will not carry a valid signature:\n"
+                     + "\n".join(signed))
+    if restricted:
+        lines.append(f"{len(restricted)} file(s) are restricted by their author. "
+                     "The result will not keep those restrictions:\n" + "\n".join(restricted))
+    if not lines:
+        return True
+    box = QMessageBox(QMessageBox.Icon.Warning, "Before you continue", "\n\n".join(lines), parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    proceed = box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return box.clickedButton() is proceed
+
+
+def ask_keep(parent, name, size, target, discard_label="Discard"):
+    """Ask whether to keep a result that is larger than the target."""
+    box = QMessageBox(
+        QMessageBox.Icon.Question, "Target size not reached",
+        f"{name} could only be reduced to {format_size(size)}. Your target is {format_size(target)}.", parent=parent,
+    )
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    keep = box.addButton("Keep it", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(discard_label, QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return box.clickedButton() is keep
