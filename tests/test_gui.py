@@ -1,3 +1,5 @@
+import zipfile
+
 from PIL import Image
 from PySide6.QtCore import QEventLoop, QTimer
 from pypdf import PdfReader, PdfWriter
@@ -16,6 +18,13 @@ def make_pdf(path, pages, password=None):
     if password:
         writer.encrypt(password)
     writer.write(path)
+
+
+def make_docx(path):
+    """A file that has the parts of a Word document and nothing else."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", "<x/>")
+    return path
 
 
 def wait_until(condition, timeout=60000):
@@ -41,8 +50,7 @@ def test_rows_appear_at_once_then_are_checked(tmp_path):
     make_pdf(locked, 1, password="secret")
     png = tmp_path / "b.png"
     Image.new("RGB", (80, 60), "red").save(png)
-    doc = tmp_path / "c.docx"
-    doc.write_bytes(b"x")
+    doc = make_docx(tmp_path / "c.docx")
     bad = tmp_path / "d.zip"
     bad.write_bytes(b"x")
 

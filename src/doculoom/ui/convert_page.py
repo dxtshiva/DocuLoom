@@ -80,11 +80,12 @@ class ConvertPage(FilePage):
                 self.files.set_outcome(key, "Saved", "ok")
                 if note:
                     details.append(f"{name}: {note}")
-            total = len(outcome.items)
             message = "No files were converted."
             if converted:
-                message = f"Converted {converted} of {total} file(s) into {written} file(s) in {out_dir.name}."
-            title = "Conversion cancelled" if outcome.cancelled else "Conversion complete"
+                message = f"Converted {converted} of {len(outcome.items)} file(s) into {written} file(s) in {out_dir.name}."
+            title = "Conversion cancelled" if outcome.cancelled else "Conversion complete" if converted else "Nothing was converted"
+            if outcome.cancelled:
+                message += f" {outcome.total - len(outcome.items)} file(s) were not processed."
             return Summary(title, message, details, reveal=out_dir if converted else None)
 
         return ProgressDialog(self, worker, summarize, "Conversion")

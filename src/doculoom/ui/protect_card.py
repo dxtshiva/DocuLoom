@@ -1,6 +1,7 @@
 """Settings card for protecting the output with a password."""
 from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit
 
+from doculoom.ui import prompts
 from doculoom.ui.sections import section
 
 
@@ -22,6 +23,13 @@ class ProtectCard:
         form.addRow(self.enabled)
         form.addRow("Password", self.password)
         form.addRow("Confirm", self.confirm)
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+        self.hint.setVisible(False)
+        form.addRow(self.hint)
+        self.password.textChanged.connect(self._show_hint)
+        self.enabled.toggled.connect(lambda: self._show_hint(self.password.text()))
         if note:
             label = QLabel(note)
             label.setObjectName("muted")
@@ -30,6 +38,10 @@ class ProtectCard:
         for box in (self.password, self.confirm):
             self.enabled.toggled.connect(box.setEnabled)
 
+    def _show_hint(self, text):
+        self.hint.setText(prompts.password_hint(text) if self.enabled.isChecked() else "")
+        self.hint.setVisible(bool(self.hint.text()))
+
     def _active(self):
         return self.enabled.isChecked() and self.frame.isEnabled()
 
@@ -37,7 +49,7 @@ class ProtectCard:
         """Return why the password cannot be used, or an empty string."""
         if not self._active():
             return ""
-        if not self.password.text():
+        if not self.password.text().strip():
             return "Enter a password for the output."
         if self.password.text() != self.confirm.text():
             return "The passwords do not match."

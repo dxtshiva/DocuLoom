@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QHeaderView, QLabel, QLineEdit, QStyle, QStyledItemDelegate,
+    QAbstractItemView, QFrame, QHeaderView, QLabel, QLineEdit, QStyle, QStyledItemDelegate, QToolTip,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 
@@ -29,6 +29,7 @@ PAD = 14
 HOVER_DELAY_MS = 500
 PREVIEW_CACHE_SIZE = 24
 PREVIEW_KINDS = ("pdf", "image")
+SHUTDOWN_WAIT_MS = 5000
 
 
 def status_colour(level, base_palette):
@@ -54,6 +55,8 @@ class RowDelegate(QStyledItemDelegate):
             return None
         editor = QLineEdit(parent)
         editor.setPlaceholderText("All pages")
+        editor.setToolTip("For example 1-3,5,8-. A missing first page means page 1 and a missing last page means "
+                          "the last page, so a lone - is every page and -3 is pages 1 to 3.")
         return editor
 
     def setEditorData(self, editor, index):
@@ -106,6 +109,7 @@ class _Tree(QTreeWidget):
         self.keys = [key for key, _, _ in columns]
         self.setHeaderLabels([label for _, label, _ in columns])
         self.setRootIsDecorated(False)
+        self.setAccessibleName("Files to process")
         self.setMouseTracking(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -181,6 +185,7 @@ class PreviewPopup(QLabel):
         self.setStyleSheet("QLabel { background: palette(base); border: 1px solid rgba(128, 128, 128, 0.5); border-radius: 8px; padding: 6px; }")
 
     def show_pixmap(self, pixmap):
+        QToolTip.hideText()
         self.setPixmap(pixmap)
         self.adjustSize()
         pos = QCursor.pos()
@@ -216,12 +221,16 @@ class FileList(QFrame):
         self.loader.ready.connect(self._preview_ready)
         self.popup = PreviewPopup()
         self._cache = OrderedDict()
+        self._requested = {}
         self._jobs = {}
         self._next_key = 0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(HOVER_DELAY_MS)
         self._timer.timeout.connect(self._show_preview)
+        self._notify_timer = QTimer(self)
+        self._notify_timer.setSingleShot(True)
+        self._notify_timer.timeout.connect(self.state_changed.emit)
 
         self.tree.files_dropped.connect(self.add_files)
         self.tree.range_committed.connect(self._commit_range)
@@ -234,12 +243,23 @@ class FileList(QFrame):
     def set_cell(self, item, key, text):
         if key in self.tree.keys:
             item.setText(self.column(key), text)
+            if key == "status":
+                item.setToolTip(self.column(key), text)
 
     def count(self):
         return self.tree.topLevelItemCount()
 
     def pending(self):
-        return sum(1 for item in self._items() if item.data(NAME, LEVEL) == "busy")
+        return len(self._jobs)
+
+    def _notify(self):
+        """Report a changed state at once when the checks are over, else once for results that arrive together."""
+        if self.pending():
+            if not self._notify_timer.isActive():
+                self._notify_timer.start(0)
+        else:
+            self._notify_timer.stop()
+            self.state_changed.emit()
 
     def _items(self):
         return [self.tree.topLevelItem(i) for i in range(self.count())]
@@ -255,8 +275,20 @@ class FileList(QFrame):
         """Return why the row cannot be turned into the target format, or an empty string."""
         return engine.why_not(Path(item.data(NAME, PATH)), self.target) if self.target else ""
 
+    @staticmethod
+    def _range_error(item):
+        """Return why the page range of the row is not valid, or an empty string."""
+        pages = item.data(NAME, PAGES)
+        if pages is None:
+            return ""
+        try:
+            engine.parse_pages(item.data(NAME, RANGE) or "", pages)
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
     def _usable(self, item):
-        return bool(item.data(NAME, USABLE)) and not self._blocked(item)
+        return bool(item.data(NAME, USABLE)) and not self._blocked(item) and not self._range_error(item)
 
     def set_target(self, target):
         """Set the format the files are to be converted to, and update every row."""
@@ -276,16 +308,28 @@ class FileList(QFrame):
             reason = self._blocked(item)
             if reason:
                 level, message = "warn", reason
-            elif item.data(NAME, PAGES) is not None:
-                try:
-                    engine.parse_pages(item.data(NAME, RANGE) or "", item.data(NAME, PAGES))
-                except ValueError as exc:
-                    level, message = "error", str(exc)
+            elif self._range_error(item):
+                level, message = "error", self._range_error(item)
         item.setData(NAME, LEVEL, level)
         self.set_cell(item, "status", message)
 
+    def _check_repaired_copies(self):
+        """Mark a row whose repaired copy has been deleted as needing repair again."""
+        for item in self._items():
+            work = item.data(NAME, WORK)
+            if work and not Path(work).exists():
+                item.setData(NAME, WORK, None)
+                item.setData(NAME, USABLE, False)
+                item.setData(NAME, REPAIRABLE, True)
+                item.setData(NAME, PROMPTED, False)
+                item.setData(NAME, CHECKED, ("warn", "Repaired copy is gone"))
+                item.setData(NAME, LEVEL, "warn")
+                self.set_cell(item, "status", "Repaired copy is gone")
+                self.tree.viewport().update()
+
     def entries(self):
         """Return (key, Source) for every file that can be processed."""
+        self._check_repaired_copies()
         return [(item.data(NAME, KEY), self._source(item)) for item in self._items() if self._usable(item)]
 
     def sources(self):
@@ -293,6 +337,7 @@ class FileList(QFrame):
 
     def unusable(self):
         """Return (name, status) for every file that cannot be processed."""
+        self._check_repaired_copies()
         status = self.column("status")
         return [(item.text(NAME), item.text(status)) for item in self._items() if not self._usable(item)]
 
@@ -316,14 +361,18 @@ class FileList(QFrame):
     def add_files(self, paths):
         for raw in paths:
             path = Path(raw)
-            if path.is_file():
-                self.tree.addTopLevelItem(self._new_item(path))
+            try:
+                if path.is_file():
+                    self.tree.addTopLevelItem(self._new_item(path))
+            except OSError:
+                continue
         self.state_changed.emit()
 
     def _new_item(self, path):
         label, icon = filetypes.describe(path)
         item = QTreeWidgetItem([""] * len(self.tree.keys))
         item.setText(NAME, path.name)
+        item.setToolTip(NAME, str(path))
         self.set_cell(item, "type", label)
         self.set_cell(item, "pages", "…")
         self.set_cell(item, "original", prompts.format_size(path.stat().st_size))
@@ -346,11 +395,16 @@ class FileList(QFrame):
     def _check_done(self, job, result):
         item = self._jobs.pop(job, None)
         if item is None:
+            if result.repaired:
+                with contextlib.suppress(OSError):
+                    Path(result.repaired).unlink()
             return
         if item.data(NAME, USABLE) and not result.usable:
             result = workers.CheckResult(item.data(NAME, PAGES), "warn", "Repair failed", usable=True,
                                          features=frozenset(item.data(NAME, FEATURES)))
         level, message = result.level, result.message
+        if self.mode == "compress" and message == workers.FIRST_FRAME:
+            level, message = "ok", "Ready"
         if self.mode != "merge" and level == "info":
             if self.mode == "convert" or Path(item.data(NAME, PATH)).suffix.lower() in engine.OOXML_EXT:
                 level, message = "ok", "Ready"
@@ -372,7 +426,7 @@ class FileList(QFrame):
         if item.data(NAME, KIND) == "pdf" and result.usable and self.mode != "compress":
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
         self.tree.viewport().update()
-        self.state_changed.emit()
+        self._notify()
         if not self.pending():
             QTimer.singleShot(0, self._after_checks)
 
@@ -408,13 +462,17 @@ class FileList(QFrame):
         self._start(item, self.inspector.submit(Path(item.data(NAME, PATH)), password))
 
     def _item_clicked(self, item, column):
-        if column == self.column("status") and item.data(NAME, LOCKED) and not self.pending():
+        if column != self.column("status") or self.pending():
+            return
+        if item.data(NAME, LOCKED):
             self._ask_for_passwords([i for i in self._items() if i.data(NAME, LOCKED)])
+        elif item.data(NAME, REPAIRABLE):
+            self._offer_repairs(again=True)
 
-    def _offer_repairs(self):
+    def _offer_repairs(self, again=False):
         if self.pending():
             return
-        items = [i for i in self._items() if i.data(NAME, REPAIRABLE) and not i.data(NAME, PROMPTED)]
+        items = [i for i in self._items() if i.data(NAME, REPAIRABLE) and (again or not i.data(NAME, PROMPTED))]
         if not items:
             return
         for item in items:
@@ -449,6 +507,7 @@ class FileList(QFrame):
         item.setData(NAME, RANGE, text.strip())
         self._show_status(item)
         self.set_cell(item, "pages", self._pages_text(item))
+        self.state_changed.emit()
 
     def _forget(self, item):
         job = item.data(NAME, JOB)
@@ -460,6 +519,7 @@ class FileList(QFrame):
                 Path(work).unlink()
 
     def remove_selected(self):
+        self.tree._set_hover(None)
         for item in self.tree.selectedItems():
             self._forget(item)
             self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
@@ -468,6 +528,7 @@ class FileList(QFrame):
             QTimer.singleShot(0, self._after_checks)
 
     def clear(self):
+        self.tree._set_hover(None)
         for item in self._items():
             self._forget(item)
         self.inspector.cancel_all()
@@ -475,15 +536,21 @@ class FileList(QFrame):
         self.tree.clear()
         self.state_changed.emit()
 
+    def shutdown(self):
+        """Stop every check and wait for the running ones to end."""
+        self.inspector.cancel_all()
+        self.loader.stop()
+        self.inspector.wait(SHUTDOWN_WAIT_MS)
+        self.popup.hide()
+
     def move_selected(self, step):
         items = sorted(self.tree.selectedItems(), key=self.tree.indexOfTopLevelItem, reverse=step > 0)
         for item in items:
             index = self.tree.indexOfTopLevelItem(item)
             target = index + step
-            if 0 <= target < self.count():
+            if 0 <= target < self.count() and not self.tree.topLevelItem(target).isSelected():
                 self.tree.takeTopLevelItem(index)
                 self.tree.insertTopLevelItem(target, item)
-        for item in items:
             item.setSelected(True)
 
     def _hover_changed(self, item):
@@ -497,15 +564,26 @@ class FileList(QFrame):
         if item is None:
             return
         path = item.data(NAME, WORK) or item.data(NAME, PATH)
-        if path in self._cache:
-            self.popup.show_pixmap(self._cache[path])
+        key = self._stamp(path)
+        if key in self._cache:
+            self.popup.show_pixmap(self._cache[key])
         else:
+            self._requested[path] = key
             self.loader.request(path, item.data(NAME, KIND), self.devicePixelRatioF(), item.data(NAME, PASSWORD) or "")
+
+    @staticmethod
+    def _stamp(path):
+        """Return a key that changes when the file at path is replaced."""
+        try:
+            info = Path(path).stat()
+        except OSError:
+            return path
+        return path, info.st_mtime_ns, info.st_size
 
     def _preview_ready(self, path, image):
         pixmap = QPixmap.fromImage(image)
         pixmap.setDevicePixelRatio(self.devicePixelRatioF())
-        self._cache[path] = pixmap
+        self._cache[self._requested.pop(path, None) or self._stamp(path)] = pixmap
         while len(self._cache) > PREVIEW_CACHE_SIZE:
             self._cache.popitem(last=False)
         item = self.tree.hover_item

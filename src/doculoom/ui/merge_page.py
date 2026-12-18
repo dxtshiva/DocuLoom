@@ -1,7 +1,10 @@
 """The Merge page."""
 from pathlib import Path
 
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+)
 
 from doculoom import engine
 from doculoom.ui import prompts
@@ -40,13 +43,15 @@ class FilePage(QWidget):
         actions = [("Add files", self.choose_files), ("Remove", self.files.remove_selected), ("Clear", self.files.clear)]
         left = QVBoxLayout()
         left.setSpacing(12)
-        left.addLayout(toolbar(actions + [(label, callback) for label, callback in buttons]))
+        bar = toolbar(actions + [(label, callback) for label, callback in buttons])
+        left.addLayout(bar)
         left.addWidget(self.files, 1)
         top = QHBoxLayout()
         top.setSpacing(16)
         top.addLayout(left, 1)
         self.protect = ProtectCard(self.protect_note)
-        top.addWidget(side_panel([*cards, self.protect.frame]))
+        side = side_panel([*cards, self.protect.frame])
+        top.addWidget(side)
 
         self.note = QLabel()
         self.note.setObjectName("muted")
@@ -63,8 +68,25 @@ class FilePage(QWidget):
         layout.addLayout(top, 1)
         layout.addLayout(bottom)
 
+        toolbar_buttons = [bar.itemAt(i).widget() for i in range(bar.count()) if bar.itemAt(i).widget()]
+        inside = [w for w in side.widget().findChildren(QWidget) if w.focusPolicy() & Qt.FocusPolicy.TabFocus]
+        order = [*toolbar_buttons, self.files.tree, *inside, self.action_button]
+        for before, after in zip(order, order[1:]):
+            QWidget.setTabOrder(before, after)
+
         self.files.state_changed.connect(self.refresh_state)
         self.refresh_state()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            focus = QApplication.focusWidget()
+            if isinstance(focus, QPushButton):
+                focus.click()
+            elif (focus is None or focus is self.files.tree) and self.action_button.isEnabled():
+                self.action_button.click()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     def refresh_state(self):
         count, pending = self.files.count(), self.files.pending()
@@ -106,13 +128,30 @@ class MergePage(FilePage):
         if not self.confirm():
             return
         name, _ = QFileDialog.getSaveFileName(self, "Save merged PDF", str(self.last_dir / "merged.pdf"), "PDF (*.pdf)")
-        if not name:
+        out_path = self.output_path(name)
+        if out_path is None:
             return
-        out_path = Path(name)
-        if out_path.suffix.lower() != ".pdf":
-            out_path = out_path.with_suffix(".pdf")
         self.last_dir = out_path.parent
         self.merge_dialog(out_path, compression).exec()
+
+    def output_path(self, name):
+        """Return the file to write for the name typed in the save dialog, or None when the user backs out.
+
+        A name that does not end in .pdf gets .pdf added; the save dialog has not asked about that name.
+        """
+        if not name:
+            return None
+        path = Path(name)
+        if path.suffix.lower() != ".pdf":
+            path = path.with_name(path.name + ".pdf")
+            if path.exists() and not prompts.ask_replace(self, path, f"{path.name} already exists."):
+                return None
+        origins = {(source.origin or source.path).resolve(): (source.origin or source.path).name
+                   for source in self.files.sources()}
+        if path.resolve() in origins and not prompts.ask_replace(
+                self, path, f"{origins[path.resolve()]} is one of the files being merged. Merging into it replaces it."):
+            return None
+        return path
 
     def merge_dialog(self, out_path, compression):
         """Return the progress popup that merges the listed files into out_path."""
@@ -131,10 +170,11 @@ class MergePage(FilePage):
                 message += " " + outcome.note
             if details:
                 message += f" {len(details)} file(s) were skipped:"
-            worker.staging.cleanup()
             return Summary("Merge complete", message, details, open_path=out_path, reveal=out_path)
 
-        return ProgressDialog(self, worker, summarize, "Merge")
+        dialog = ProgressDialog(self, worker, summarize, "Merge")
+        dialog.failure_details = left_out
+        return dialog
 
     def _compression_message(self, compressed, target, dialog, password):
         before = prompts.format_size(compressed.original_size)

@@ -1,6 +1,8 @@
+import types
 import threading
 
 import pytest
+from test_gui import make_docx
 import win32com.client
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -193,8 +195,7 @@ def test_inspect(tmp_path):
     tiff = tmp_path / "c.tif"
     frames = [Image.new("RGB", (10, 10), c) for c in ("red", "green", "blue")]
     frames[0].save(tiff, save_all=True, append_images=frames[1:])
-    doc = tmp_path / "d.docx"
-    doc.write_bytes(b"x")
+    doc = make_docx(tmp_path / "d.docx")
     assert inspect(pdf) == 4
     assert inspect(png) == 1
     assert inspect(tiff) == 3
@@ -227,6 +228,7 @@ def test_stuck_office_conversion_times_out(monkeypatch, tmp_path):
 
     class App:
         Documents = Docs()
+        Options = types.SimpleNamespace()
 
         def Quit(self):
             pass
@@ -238,8 +240,7 @@ def test_stuck_office_conversion_times_out(monkeypatch, tmp_path):
     monkeypatch.setattr(office.os, "kill", lambda pid, sig: (killed.append(pid), release.set()))
     monkeypatch.setattr(win32com.client, "DispatchEx", lambda name: App())
 
-    doc = tmp_path / "a.docx"
-    doc.write_bytes(b"x")
+    doc = make_docx(tmp_path / "a.docx")
     result = {}
 
     def run():

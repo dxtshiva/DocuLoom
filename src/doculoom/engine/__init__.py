@@ -2,17 +2,19 @@
 from doculoom.engine.kinds import (
     EXCEL_EXT, IMAGE_EXT, OFFICE_EXT, OOXML_EXT, POWERPOINT_EXT, SUPPORTED_EXT, TEXT_EXT, WORD_EXT,
     Cancelled, Compression, CompressResult, ConversionError, MergeResult, Options, PasswordError, Source, classify,
+    describe_error,
 )
 from doculoom.engine.compress import compress_file, compress_output, keep, replace_output
 from doculoom.engine.convert import convert_file, targets, why_not
 from doculoom.engine.ghostscript import looks_damaged, render_first_page, repair_pdf
 from doculoom.engine.merge import merge
+from doculoom.engine.text import encoding_of as text_encoding
 from doculoom.engine.pages import accepts_password, inspect, open_pdf, parse_pages, pdf_features
 from doculoom.engine.protect import save_output
 
 __all__ = [
     "EXCEL_EXT", "IMAGE_EXT", "OFFICE_EXT", "OOXML_EXT", "POWERPOINT_EXT", "SUPPORTED_EXT", "TEXT_EXT", "WORD_EXT",
     "Cancelled", "Compression", "CompressResult", "ConversionError", "MergeResult", "Options", "PasswordError", "Source",
-    "accepts_password", "classify", "compress_file", "compress_output", "convert_file", "targets", "why_not", "inspect", "keep", "looks_damaged", "merge", "open_pdf", "parse_pages",
+    "accepts_password", "classify", "describe_error", "text_encoding", "compress_file", "compress_output", "convert_file", "targets", "why_not", "inspect", "keep", "looks_damaged", "merge", "open_pdf", "parse_pages",
     "pdf_features", "render_first_page", "repair_pdf", "replace_output", "save_output",
 ]

@@ -1,6 +1,7 @@
 import zipfile
 
 import pytest
+import pythoncom
 import win32com.client
 
 from doculoom import engine
@@ -12,6 +13,7 @@ HINDI = "बिक्री"
 
 
 def application(name):
+    pythoncom.CoInitialize()
     try:
         app = win32com.client.DispatchEx(name)
     except Exception:
@@ -57,7 +59,7 @@ def engine_used(request, monkeypatch):
             pytest.skip("LibreOffice is not installed")
 
         def unavailable(*args):
-            raise RuntimeError("not used")
+            raise office.NoOffice()
 
         monkeypatch.setattr(office, "_office_com", unavailable)
     return request.param
@@ -110,10 +112,11 @@ def test_characters_that_a_file_name_cannot_hold_are_replaced(tmp_path):
 
 def test_missing_office_software_is_reported(tmp_path, monkeypatch):
     def unavailable(*args):
-        raise RuntimeError("not used")
+        raise office.NoOffice()
 
     monkeypatch.setattr(office, "_office_com", unavailable)
     monkeypatch.setattr(office, "_find_soffice", lambda: None)
-    (tmp_path / "a.docx").write_bytes(b"x")
+    with zipfile.ZipFile(tmp_path / "a.docx", "w") as archive:
+        archive.writestr("word/document.xml", "<x/>")
     with pytest.raises(engine.ConversionError, match="Needs Microsoft Office or LibreOffice"):
         convert(tmp_path / "a.docx", tmp_path, "doc")

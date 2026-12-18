@@ -4,7 +4,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, StreamObject, TextStringObject
 
 from doculoom import engine
-from doculoom.engine import compress, ghostscript
+from doculoom.engine import compress, ghostscript, protect
 from doculoom.ui import workers
 from doculoom.ui import prompts
 from doculoom.ui.compress_page import CompressPage
@@ -52,11 +52,11 @@ def test_target_steps_only_go_stronger():
     assert compress.steps(60, 20, True) == [(60, 20)]
 
 
-def test_unique_path(tmp_path):
+def test_reserve_path(tmp_path):
     first = tmp_path / "a_compressed.pdf"
-    assert compress.unique_path(first) == first
-    first.write_bytes(b"x")
-    assert compress.unique_path(first).name == "a_compressed (2).pdf"
+    assert protect.reserve_path(first) == first
+    assert first.exists()
+    assert protect.reserve_path(first).name == "a_compressed (2).pdf"
 
 
 def test_compress_pdf_reports_pages_and_shrinks(tmp_path):
@@ -110,7 +110,7 @@ def test_images_keep_format_or_become_pdf(tmp_path):
     kept = engine.compress_file(engine.Source(source), tmp_path, engine.Compression(150, 75), tmp_path)
     assert kept.destination.suffix == ".jpg"
     with Image.open(kept.destination) as img:
-        assert max(img.size) == 1754
+        assert img.size == (1754, 1169)
     as_pdf = engine.compress_file(
         engine.Source(source), tmp_path, engine.Compression(150, 75, image_output="pdf"), tmp_path
     )

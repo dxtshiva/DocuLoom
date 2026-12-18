@@ -58,7 +58,12 @@ In a kept Office file only the pictures are resized and recompressed; text, vide
 
 - PDF to images gives one picture per page, named `report_01.jpg`, at the chosen DPI. Double-click the **Pages** cell to convert only some pages.
 - PDF to Word is done by DocuLoom itself. It keeps paragraphs, headings, bold and italic, pictures, filled form values, and tables that have drawn lines. Columns are read one after the other. Lists become ordinary lines, fonts are replaced, drawings made of lines and shapes are not copied, and a scanned page becomes a picture, so check the result.
-- Excel to CSV gives one UTF-8 file per sheet, named `book_Sheet1.csv`. With LibreOffice, a sheet name holding `< > " |` cannot be exported.
+- Excel to CSV gives one UTF-8 file per visible sheet, named `book_Sheet1.csv`. Numbers are written as stored, in full precision, and dates as year-month-day; hidden sheets are skipped and the result says so. With LibreOffice, a sheet name holding `< > " |` cannot be exported.
+- PDF to text keeps Hindi, Arabic, Hebrew, and other complex scripts by reading the text layer of the PDF.
+- A `.txt` file with Hindi, Arabic, Hebrew, or another complex script is drawn as shapes with a hidden text layer, so search and copy give the right letters. Markdown, HTML, and CSV files with these scripts look right, but search and copy in the PDF can lose letters.
+- Cancel stops Word, Excel, and PowerPoint at once by ending the instance DocuLoom started; Office may offer to recover the file the next time it starts.
+- Text files are read as UTF-8, UTF-16, or UTF-32 when a byte order mark or the zero bytes say so, otherwise as UTF-8, and last in the code page of the computer; the status then reads **Text read as ...**. Files over 60 MB are refused. Page numbers are printed only when **Page numbers** is ticked.
+- A page range may leave out either end: `3-` is page 3 to the last, `-3` is pages 1 to 3, and `-` is every page.
 - **Protect output** applies to PDF results only.
 
 ## Passwords
@@ -67,7 +72,9 @@ A PDF that needs a password shows **Password needed**. After the files are check
 
 To protect the result, tick **Require a password** under **Protect output** on either page and type the password twice. PDFs are encrypted with AES-256, and in Compress they are saved even when not smaller. Images kept in their own format are not protected. Without this option, the result made from a protected file has no password.
 
-While repairing, compressing, or before encrypting, unprotected working copies are written to the Windows temporary folder. They are removed when the step or batch ends, and repaired copies when their row is removed or the app closes.
+While repairing, compressing, or before encrypting, unprotected working copies are written to the Windows temporary folder. They are removed when the step or batch ends, whether it finished, failed, or was cancelled, and repaired copies when their row is removed or the app closes. If DocuLoom is ended by Windows or the Task Manager it cannot clean up, and its unpacked `_MEI` folder and working folders stay in the temporary folder until you delete them.
+
+Word, Excel, PowerPoint, and LibreOffice files are opened with pictures, templates, and links that point outside the file turned into missing local files, and with web formulas replaced by their stored values, so converting a file makes no network request. Old `.doc`, `.xls`, `.ppt`, and `.rtf` files cannot be changed this way; Word and Excel are told not to update links when they open them, and this was not tested for those formats.
 
 ## Damaged files
 
@@ -85,6 +92,8 @@ py -3.14 -m venv .venv
 ```
 
 Run the tests with `.venv\Scripts\python -m pytest`.
+
+`requirements.in` lists the packages DocuLoom needs. `requirements.txt` pins them and everything they pull in to exact versions and file hashes, and pip refuses a file that does not match. The build checks the bundled Ghostscript files against known hashes, and the release workflow uses actions pinned to commit hashes.
 
 ## Build the executable
 

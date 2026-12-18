@@ -53,6 +53,11 @@ class MainWindow(QMainWindow):
         QGuiApplication.styleHints().colorSchemeChanged.connect(lambda *_: self.refresh_stylesheet())
         self.set_theme(saved if saved in SCHEMES else "System")
 
+    def closeEvent(self, event):
+        for page in (self.merge_page, self.compress_page, self.convert_page):
+            page.files.shutdown()
+        super().closeEvent(event)
+
     def set_theme(self, name):
         QGuiApplication.styleHints().setColorScheme(SCHEMES[name])
         self.settings.setValue("theme", name)

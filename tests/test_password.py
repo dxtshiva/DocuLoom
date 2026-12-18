@@ -345,7 +345,7 @@ def test_merge_page_protects_a_compressed_result(tmp_path, monkeypatch, target, 
     assert len(opens_only_with(out, "new").pages) == 6
     compressed = not target or keep
     assert (out.stat().st_size < source.stat().st_size / 2) is compressed
-    assert not (tmp_path / "pass0.pdf.part").exists()
+    assert not list(tmp_path.glob("*.part"))
 
 
 def test_compress_page_protects_pdfs_and_names_unprotected_images(tmp_path):

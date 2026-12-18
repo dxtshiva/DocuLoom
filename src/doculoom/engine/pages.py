@@ -1,14 +1,39 @@
 """Page ranges, PDF opening, and file inspection."""
+import functools
 from pathlib import Path
 
 from PIL import Image
-from pypdf import PdfReader
+from pypdf import PdfReader, apply_configuration
 
+from doculoom.engine import office, text
 from doculoom.engine.kinds import MAX_TIFF_PAGES, ConversionError, PasswordError, classify
 
 
+MAX_STREAM_BYTES = 2_000_000_000
+
+
+def large_streams(function):
+    """Let the function copy PDFs that hold a stream over 75 MB, which pypdf refuses to read by default."""
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with apply_configuration(maximum_declared_stream_length=MAX_STREAM_BYTES):
+            return function(*args, **kwargs)
+    return wrapper
+
+
+def _number(text):
+    """Return a page number written with the digits 0 to 9 only."""
+    text = text.strip()
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError
+    return int(text)
+
+
 def parse_pages(spec, total):
-    """Turn a spec such as '1-3,5,8-' into zero-based page indexes."""
+    """Turn a spec such as '1-3,5,8-' into zero-based page indexes.
+
+    A missing first page means page 1 and a missing last page means the last page, so '-' is every page and '-3' is 1-3.
+    """
     if not spec.strip():
         return list(range(total))
     pages = []
@@ -18,8 +43,8 @@ def parse_pages(spec, total):
         try:
             if not part:
                 raise ValueError
-            first = int(lo) if lo.strip() else 1
-            last = (int(hi) if hi.strip() else total) if sep else first
+            first = _number(lo) if lo.strip() else 1
+            last = (_number(hi) if hi.strip() else total) if sep else first
         except ValueError:
             raise ValueError(f"Invalid page range '{part}'") from None
         if first < 1 or last > total or first > last:
@@ -77,4 +102,8 @@ def inspect(path, password=""):
         if frames > MAX_TIFF_PAGES:
             raise ConversionError(f"TIFF has more than {MAX_TIFF_PAGES} pages")
         return frames
+    if kind == "office":
+        office.check(path)
+    elif kind == "text":
+        text.check(path)
     return None

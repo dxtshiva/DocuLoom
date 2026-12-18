@@ -8,9 +8,31 @@ from PySide6.QtWidgets import (
 from doculoom import engine, palette
 
 
+PASSWORD_BYTES = 127
+
+
 def format_size(size):
-    """Return a byte count as KB or MB."""
-    return f"{size / 1_000_000:.2f} MB" if size >= 1_000_000 else f"{max(size / 1000, 0.1):.0f} KB"
+    """Return a byte count as bytes, KB, or MB."""
+    if size >= 999_500:
+        return f"{size / 1_000_000:.2f} MB"
+    return f"{size} bytes" if size < 500 else f"{max(round(size / 1000), 1)} KB"
+
+
+def password_hint(text):
+    """Return a note when only the first part of a password is used, else an empty string."""
+    if len(text.encode()) > PASSWORD_BYTES:
+        return f"Only the first {PASSWORD_BYTES} bytes of a password are used."
+    return ""
+
+
+def ask_replace(parent, path, reason):
+    """Ask whether to replace an existing file and return whether to go on."""
+    box = QMessageBox(QMessageBox.Icon.Question, "Replace file?", f"{reason}\n\n{path}", parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    replace = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return box.clickedButton() is replace
 
 
 def warn(parent, title, text):
@@ -68,8 +90,9 @@ class PasswordDialog(QDialog):
         self.files = files
         self.passwords = [None] * len(files)
         self.fields, self.errors = [], []
+        self._borrowed = set()
         self._waiting = 0
-        self._pool = QThreadPool(self)
+        self._pool = QThreadPool.globalInstance()
         self._checked.connect(self._result)
 
         message = QLabel("These PDFs need a password to open. Passwords are kept only while DocuLoom is open.")
@@ -91,6 +114,7 @@ class PasswordDialog(QDialog):
             rows.addLayout(block)
             self.fields.append(field)
             self.errors.append(error)
+            field.textChanged.connect(lambda text, row=len(self.fields) - 1: self._typed(row, text))
         rows.addStretch()
         scroll = QScrollArea()
         scroll.setWidget(holder)
@@ -130,6 +154,10 @@ class PasswordDialog(QDialog):
         for field in self.fields:
             field.setEchoMode(mode)
 
+    def _typed(self, index, text):
+        if self.passwords[index] is None:
+            self._say(index, password_hint(text), "warn")
+
     def _say(self, index, text, level=None):
         label = self.errors[index]
         label.setText(text)
@@ -141,13 +169,25 @@ class PasswordDialog(QDialog):
         path = self.files[index][1]
         self._waiting += 1
         self.unlock_button.setEnabled(False)
-        self._pool.start(lambda: self._checked.emit(index, password, engine.accepts_password(path, password)))
+        self._pool.start(lambda: self._answer(index, password, path))
+
+    def _answer(self, index, password, path):
+        accepted = engine.accepts_password(path, password)
+        try:
+            self._checked.emit(index, password, accepted)
+        except RuntimeError:
+            pass
 
     def _unlock(self):
-        for index, field in enumerate(self.fields):
-            if self.passwords[index] is None and field.text():
+        waiting = [index for index, known in enumerate(self.passwords) if known is None]
+        if not any(self.fields[index].text() for index in waiting):
+            for index in waiting:
+                self._say(index, "Enter a password", "warn")
+            return
+        for index in waiting:
+            if self.fields[index].text():
                 self._say(index, "")
-                self._try(index, field.text())
+                self._try(index, self.fields[index].text())
 
     def _result(self, index, password, accepted):
         self._waiting -= 1
@@ -158,8 +198,12 @@ class PasswordDialog(QDialog):
                 self._say(index, "Unlocked", "ok")
                 if self.use_all.isChecked():
                     for other, known in enumerate(self.passwords):
-                        if known is None:
+                        if known is None and not self.fields[other].text():
+                            self._borrowed.add(other)
                             self._try(other, password)
+            elif index in self._borrowed:
+                self._borrowed.discard(index)
+                self._say(index, "That password does not open this file", "warn")
             elif password == self.fields[index].text():
                 self._say(index, "Wrong password", "error")
         if not self._waiting:

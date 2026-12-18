@@ -8,14 +8,15 @@ from pypdf import PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject
 
 from doculoom.engine.images import image_to_pdf
-from doculoom.engine.kinds import Cancelled, ConversionError, MergeResult, Options, classify
+from doculoom.engine.mergeparts import copy_attachments, labels_of, open_action, prefix_destinations
+from doculoom.engine.kinds import Cancelled, ConversionError, MergeResult, Options, classify, describe_error
 from doculoom.engine.office import office_to_pdf
-from doculoom.engine.pages import open_pdf, parse_pages
-from doculoom.engine.protect import encrypt
+from doculoom.engine.pages import large_streams, open_pdf, parse_pages
+from doculoom.engine.protect import encrypt, part_file
 from doculoom.engine.text import text_to_pdf
 
 
-def to_pdf(src, workdir, opts):
+def to_pdf(src, workdir, opts, cancelled=lambda: False):
     """Return a PDF path for the source, converting it into workdir if needed."""
     src = Path(src).resolve()
     kind = classify(src)
@@ -26,11 +27,11 @@ def to_pdf(src, workdir, opts):
     sub = Path(tempfile.mkdtemp(dir=workdir))
     out = sub / (src.stem + ".pdf")
     if kind == "image":
-        image_to_pdf(src, out, opts)
+        image_to_pdf(src, out, opts, cancelled)
     elif kind == "text":
         text_to_pdf(src, out, opts)
     else:
-        return office_to_pdf(src, sub)
+        return office_to_pdf(src, sub, cancelled)
     return out
 
 
@@ -85,6 +86,19 @@ def _prepare_form(reader, names):
     return bool(acro.get("/NeedAppearances"))
 
 
+def _nothing_merged(skipped):
+    """Return the error for a merge with no pages, naming why each file was left out."""
+    return ConversionError("\n".join(["No pages to merge"] + [f"{name}: {reason}" for name, reason in skipped]))
+
+
+def _drop_pages(writer, start):
+    """Remove the pages after the first start pages, and what only they used."""
+    while len(writer.pages) > start:
+        writer.remove_page(len(writer.pages) - 1)
+    writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
+
+
+@large_streams
 def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, password=""):
     """Merge sources into out_path and return a MergeResult. A password encrypts the output.
 
@@ -103,18 +117,18 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
             original = source.origin or source.path
             report("convert", index, len(sources), original.name)
             try:
-                pdf = to_pdf(source.path, Path(tmp), opts)
+                pdf = to_pdf(source.path, Path(tmp), opts, cancelled)
                 pages = parse_pages(source.pages, len(open_pdf(pdf, source.password).pages))
                 plan.append((pdf, pages, original, source.password))
-            except (ConversionError, ValueError) as exc:
-                skipped.append((original.name, str(exc)))
-            except Exception:
-                skipped.append((original.name, "Unreadable file"))
+            except Cancelled:
+                raise
+            except Exception as exc:
+                skipped.append((original.name, describe_error(exc)))
         report("convert", len(sources), len(sources), "")
 
         total = sum(len(pages) for _, pages, _, _ in plan)
         if not total:
-            raise ConversionError("No pages to merge")
+            raise _nothing_merged(skipped)
         writer = _Writer()
         names, redraw = set(), False
 
@@ -124,25 +138,51 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
             report("copy", len(writer.pages), total, original.name)
 
         writer.on_page = page_added
-        for pdf, pages, original, source_password in plan:
+        labels, labelled, attached, jump = [], False, set(), None
+        for index, (pdf, pages, original, source_password) in enumerate(plan):
             start = len(writer.pages)
-            for run in _runs(pages):
-                reader = open_pdf(pdf, source_password)
-                redraw = _prepare_form(reader, names) or redraw
-                writer.append(reader, pages=run, import_outline=False)
+            try:
+                for run in _runs(pages):
+                    reader = open_pdf(pdf, source_password)
+                    redraw = _prepare_form(reader, names) or redraw
+                    try:
+                        prefix_destinations(reader, f"f{index}-")
+                    except Exception:
+                        pass
+                    writer.append(reader, pages=run, import_outline=False)
+                    given = labels_of(reader, run)
+                    labelled = labelled or given is not None
+                    labels.extend(given if given is not None else [str(page + 1) for page in run])
+            except Cancelled:
+                raise
+            except Exception as exc:
+                _drop_pages(writer, start)
+                del labels[start:]
+                skipped.append((original.name, describe_error(exc, default="Could not be copied")))
+                continue
             if opts.bookmarks and pages:
                 writer.add_outline_item(title=original.stem, page_number=start)
+            copy_attachments(reader, writer, attached)
+            jump = jump or open_action(open_pdf(pdf, source_password), pages, writer, start)
+        if not writer.pages:
+            raise _nothing_merged(skipped)
         if redraw:
             writer.set_need_appearances_writer(True)
+        if jump is not None:
+            writer.root_object[NameObject("/OpenAction")] = jump
+        if labelled:
+            for number, label in enumerate(labels):
+                writer.set_page_label(number, number, prefix=label)
 
-        report("write", total, total, out_path.name)
+        merged = len(writer.pages)
+        report("write", merged, merged, out_path.name)
         if password:
             encrypt(writer, password)
-        part = out_path.with_name(out_path.name + ".part")
+        part = part_file(out_path)
         try:
             with open(part, "wb") as handle:
                 writer.write(handle)
             os.replace(part, out_path)
         finally:
             part.unlink(missing_ok=True)
-    return MergeResult(pages=total, skipped=skipped)
+    return MergeResult(pages=merged, skipped=skipped)

@@ -4,16 +4,19 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, QSize, QThreadPool, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 
 from doculoom import engine
 
+FIRST_FRAME = "First frame only"
 PREVIEW_BOX = QSize(240, 320)
 CHECK_THREADS = 4
 PREVIEW_THREADS = 2
 PROGRESS_INTERVAL = 0.04
 REPAIR_MESSAGES = {"repaired": "Repaired", "partial": "Partly repaired", "blank": "Looks blank"}
+PDF_SCAN_BYTES = 4_000_000
 FEATURE_MESSAGES = {
     frozenset(): "Ready",
     frozenset({"signed"}): "Signed",
@@ -45,15 +48,7 @@ class MergeOutcome:
 class CompressOutcome:
     items: list = field(default_factory=list)
     cancelled: bool = False
-
-
-def _failure_reason(exc):
-    """Return the text shown for a file that could not be processed."""
-    if isinstance(exc, (engine.ConversionError, ValueError)):
-        return str(exc)
-    if isinstance(exc, FileNotFoundError):
-        return "File not found"
-    return "Could not save the file" if isinstance(exc, PermissionError) else "Unreadable file"
+    total: int = 0
 
 
 def _page_count(source):
@@ -67,34 +62,68 @@ def _looks_like_pdf(path):
     if engine.classify(path) != "pdf":
         return False
     with open(path, "rb") as handle:
-        return b"%PDF" in handle.read(1024)
+        if b"%PDF-" not in handle.read(1024):
+            return False
+        handle.seek(0)
+        return any(marker in handle.read(PDF_SCAN_BYTES) for marker in (b" obj", b"\nobj", b"startxref"))
 
 
 def check_file(path, cancelled=lambda: False, read_through=True, password=""):
     """Describe a file for the list. read_through also reads every page of a PDF for damage."""
+    try:
+        return _check(path, cancelled, read_through, password)
+    except engine.Cancelled:
+        raise
+    except Exception as exc:
+        return CheckResult(None, "error", engine.describe_error(exc))
+
+
+def _check(path, cancelled, read_through, password):
     try:
         pages = engine.inspect(path, password)
     except engine.PasswordError:
         return CheckResult(None, "warn", "Password needed", locked=True)
     except engine.ConversionError as exc:
         return CheckResult(None, "error", str(exc))
+    except (FileNotFoundError, PermissionError):
+        raise
     except Exception:
         if _looks_like_pdf(path):
             return CheckResult(None, "warn", "Needs repair", repairable=True)
         return CheckResult(None, "error", "Unreadable file")
     if engine.classify(path) != "pdf":
-        if pages is None:
-            return CheckResult(None, "info", "Converted on merge", usable=True)
-        return CheckResult(pages, "ok", "Ready", usable=True)
+        return _described(path, pages)
     try:
         features = frozenset(engine.pdf_features(path, password))
     except Exception:
         features = frozenset()
-    if read_through and engine.looks_damaged(path, cancelled, password):
+    verdict = engine.looks_damaged(path, cancelled, password) if read_through else False
+    if verdict is None:
+        return CheckResult(pages, "warn", "Could not be checked", usable=True, features=features)
+    if verdict:
         return CheckResult(pages, "warn", "Damaged", usable=True, features=features, repairable=True)
     level = "warn" if features else "ok"
     message = "Restricted" if "restricted" in features else FEATURE_MESSAGES[features]
     return CheckResult(pages, level, message, usable=True, features=features)
+
+
+def _described(path, pages):
+    """Describe a file that is not a PDF."""
+    kind = engine.classify(path)
+    if kind == "text":
+        encoding, guessed = engine.text_encoding(path)
+        if guessed:
+            return CheckResult(None, "warn", f"Text read as {encoding}", usable=True)
+    elif kind == "image" and _animated(path):
+        return CheckResult(pages, "warn", FIRST_FRAME, usable=True)
+    if pages is None:
+        return CheckResult(None, "info", "Converted on merge", usable=True)
+    return CheckResult(pages, "ok", "Ready", usable=True)
+
+
+def _animated(path):
+    with Image.open(path) as image:
+        return bool(getattr(image, "is_animated", False)) and image.format != "TIFF"
 
 
 def repair_file(path, out, cancelled, password=""):
@@ -113,7 +142,7 @@ def repair_file(path, out, cancelled, password=""):
     return result
 
 
-def render_preview(path, kind, ratio, password=""):
+def render_preview(path, kind, ratio, password="", cancelled=lambda: False):
     """Render a first-page or image preview that fits the preview box, or return None."""
     box = QSize(round(PREVIEW_BOX.width() * ratio), round(PREVIEW_BOX.height() * ratio))
     if kind == "pdf":
@@ -126,7 +155,7 @@ def render_preview(path, kind, ratio, password=""):
             with tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp) / "page.png"
                 engine.render_first_page(path, out, max(round(width * scale), 1), max(round(height * scale), 1),
-                                         password)
+                                         password, cancelled)
                 image = QImage(str(out))
         except Exception:
             return None
@@ -153,11 +182,15 @@ class _FileTask(QRunnable):
             result = self.work()
         except engine.Cancelled:
             return
+        except Exception as exc:
+            result = CheckResult(None, "error", engine.describe_error(exc))
         if self.job in self.owner.alive:
             try:
                 self.owner.done.emit(self.job, result)
             except RuntimeError:
                 pass  # Ignore results that arrive after the owner is deleted.
+        elif getattr(result, "repaired", None):
+            Path(result.repaired).unlink(missing_ok=True)
 
 
 class Inspector(QObject):
@@ -191,6 +224,11 @@ class Inspector(QObject):
 
     def cancel_all(self):
         self.alive.clear()
+        self._pool.clear()
+
+    def wait(self, milliseconds):
+        """Wait for running checks to end and return whether they all have."""
+        return self._pool.waitForDone(milliseconds)
 
 
 class _PreviewTask(QRunnable):
@@ -199,8 +237,10 @@ class _PreviewTask(QRunnable):
         self.owner, self.path, self.kind, self.ratio, self.password = owner, path, kind, ratio, password
 
     def run(self):
-        image = render_preview(self.path, self.kind, self.ratio, self.password)
-        if image is not None:
+        if self.owner.stopped:
+            return
+        image = render_preview(self.path, self.kind, self.ratio, self.password, lambda: self.owner.stopped)
+        if image is not None and not self.owner.stopped:
             try:
                 self.owner.ready.emit(self.path, image)
             except RuntimeError:
@@ -214,8 +254,15 @@ class PreviewLoader(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.stopped = False
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(PREVIEW_THREADS)
+
+    def stop(self):
+        """Stop rendering previews and wait for the running ones to end."""
+        self.stopped = True
+        self._pool.clear()
+        self._pool.waitForDone(5000)
 
     def request(self, path, kind, ratio, password=""):
         self._pool.start(_PreviewTask(self, path, kind, ratio, password))
@@ -248,15 +295,22 @@ class _Worker(QObject):
         self._last = now
         self.progress.emit(stage, done, total, label)
 
+    def cleanup(self):
+        """Remove the working files of the job."""
+
     def run(self):
         try:
             outcome = self.work()
         except engine.Cancelled:
             self.cancelled.emit()
-        except Exception as exc:
-            self.failed.emit(str(exc) or type(exc).__name__)
+        except BaseException as exc:
+            self.failed.emit(engine.describe_error(exc, self.out_folder(), "The job could not be completed"))
         else:
             self.done.emit(outcome)
+
+    def out_folder(self):
+        """Return the folder the job writes into."""
+        return None
 
 
 class MergeWorker(_Worker):
@@ -266,7 +320,13 @@ class MergeWorker(_Worker):
         super().__init__()
         self.sources, self.out_path, self.opts, self.compression = sources, Path(out_path), opts, compression
         self.password = password
-        self.staging = tempfile.TemporaryDirectory()
+        self.staging = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+
+    def cleanup(self):
+        self.staging.cleanup()
+
+    def out_folder(self):
+        return self.out_path.parent
 
     def work(self):
         if not self.compression:
@@ -290,7 +350,8 @@ class MergeWorker(_Worker):
         except engine.Cancelled:
             outcome.note = "Compression was cancelled, so the merged file was saved uncompressed."
         except Exception as exc:
-            outcome.note = f"Compression failed ({exc}), so the merged file was saved uncompressed."
+            outcome.note = (f"Compression failed ({engine.describe_error(exc, self.out_path.parent)}), "
+                            "so the merged file was saved uncompressed.")
         if self.password:
             engine.save_output(target, self.out_path, self.password)
             if outcome.compressed:
@@ -305,10 +366,16 @@ class CompressWorker(_Worker):
         super().__init__()
         self.entries, self.out_dir, self.compression = entries, Path(out_dir), compression
         self.password = password
-        self.staging = tempfile.TemporaryDirectory()
+        self.staging = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+
+    def cleanup(self):
+        self.staging.cleanup()
+
+    def out_folder(self):
+        return self.out_dir
 
     def work(self):
-        outcome = CompressOutcome()
+        outcome = CompressOutcome(total=len(self.entries))
         for index, (key, source) in enumerate(self.entries):
             if self.is_cancelled():
                 outcome.cancelled = True
@@ -330,7 +397,7 @@ class CompressWorker(_Worker):
             except Exception as exc:
                 size = original.stat().st_size if original.exists() else 0
                 result = engine.CompressResult(name=name, original_size=size, status="failed")
-                outcome.items.append((key, result, _failure_reason(exc)))
+                outcome.items.append((key, result, engine.describe_error(exc, self.out_dir)))
         return outcome
 
 
@@ -347,9 +414,12 @@ class ConvertWorker(_Worker):
         self.entries, self.out_dir, self.target = entries, Path(out_dir), target
         self.opts, self.password, self.dpi = opts, password, dpi
 
+    def out_folder(self):
+        return self.out_dir
+
     def work(self):
-        outcome = CompressOutcome()
-        with tempfile.TemporaryDirectory() as staging:
+        outcome = CompressOutcome(total=len(self.entries))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as staging:
             for index, (key, source) in enumerate(self.entries):
                 if self.is_cancelled():
                     outcome.cancelled = True
@@ -366,5 +436,5 @@ class ConvertWorker(_Worker):
                     outcome.cancelled = True
                     break
                 except Exception as exc:
-                    outcome.items.append((key, name, [], "", _failure_reason(exc)))
+                    outcome.items.append((key, name, [], "", engine.describe_error(exc, self.out_dir)))
         return outcome

@@ -50,6 +50,8 @@ class MergeOptions:
         form.addRow("Margin", self.text_margin)
         form.addRow("Font", self.text_font)
         form.addRow("Size", self.text_pt)
+        self.text_numbers = QCheckBox("Page numbers")
+        form.addRow(self.text_numbers)
 
         output, form = section("Output")
         self.bookmarks = QCheckBox("Bookmark per file")
@@ -67,5 +69,6 @@ class MergeOptions:
             text_margin_mm=self.text_margin.value(),
             text_font=self.text_font.currentFont().family(),
             text_pt=self.text_pt.value(),
+            text_page_numbers=self.text_numbers.isChecked(),
             bookmarks=self.bookmarks.isChecked(),
         )

@@ -44,6 +44,7 @@ class CompressPage(FilePage):
         def summarize(outcome, dialog):
             details, saved, gained = list(left_out), 0, 0
             for key, result, reason in outcome.items:
+                details.extend(f"{result.name}: {note}" for note in result.notes)
                 if result.status == "missed":
                     if prompts.ask_keep(dialog, result.name, result.size, compression.target_bytes):
                         try:
@@ -65,13 +66,13 @@ class CompressPage(FilePage):
                 }.get(result.status, (reason, "error"))
                 self.files.set_outcome(key, status, level)
                 details.append(f"{result.name}: {status}")
-            worker.staging.cleanup()
-            total = len(outcome.items)
             message = "No files were saved."
             if saved:
                 smaller = f", {prompts.format_size(gained)} smaller" if gained else ""
-                message = f"Saved {saved} of {total} file(s) in {out_dir.name}{smaller}."
-            title = "Compression cancelled" if outcome.cancelled else "Compression complete"
+                message = f"Saved {saved} of {len(outcome.items)} file(s) in {out_dir.name}{smaller}."
+            title = "Compression cancelled" if outcome.cancelled else "Compression complete" if saved else "Nothing was saved"
+            if outcome.cancelled:
+                message += f" {outcome.total - len(outcome.items)} file(s) were not processed."
             return Summary(title, message, details, reveal=out_dir if saved else None)
 
         return ProgressDialog(self, worker, summarize, "Compression")

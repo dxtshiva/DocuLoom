@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from doculoom import engine
+
 PROGRESS_PAGE, RESULT_PAGE = 0, 1
 DIALOG_WIDTH = 480
 
@@ -47,6 +49,7 @@ class ProgressDialog(QDialog):
         super().__init__(parent)
         self.summarize = summarize
         self.summary = None
+        self.failure_details = []
         self.running = False
         self._files = None
         self.setWindowTitle(title)
@@ -119,7 +122,10 @@ class ProgressDialog(QDialog):
 
     def exec(self):
         self.start()
-        return super().exec()
+        try:
+            return super().exec()
+        finally:
+            self.deleteLater()
 
     def reject(self):
         if self.running:
@@ -173,12 +179,23 @@ class ProgressDialog(QDialog):
 
     def _on_done(self, outcome):
         self._stop_thread()
-        self._show(self.summarize(outcome, self))
+        try:
+            try:
+                summary = self.summarize(outcome, self)
+            except Exception as exc:
+                summary = Summary(f"{self.windowTitle()} failed",
+                                  engine.describe_error(exc, self.worker.out_folder(), "The result could not be shown"))
+            self._show(summary)
+        finally:
+            self.worker.cleanup()
 
     def _on_failed(self, message):
         self._stop_thread()
-        self._show(Summary(f"{self.windowTitle()} failed", message))
+        self.worker.cleanup()
+        message, *reasons = message.split("\n")
+        self._show(Summary(f"{self.windowTitle()} failed", message, self.failure_details + reasons))
 
     def _on_cancelled(self):
         self._stop_thread()
+        self.worker.cleanup()
         super().reject()
