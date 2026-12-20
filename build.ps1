@@ -4,6 +4,7 @@ Set-Location $PSScriptRoot
 $python = if (Test-Path ".venv\Scripts\python.exe") { ".venv\Scripts\python.exe" } else { "python" }
 
 if (-not (Test-Path "vendor\ghostscript\gswin64c.exe")) { .\fetch-ghostscript.ps1 }
+.\fetch-ocr-models.ps1
 
 $expected = @{
     "gswin64c.exe" = "88daecc0b6477cf9695c80d2247854a18d8852032ac78b4c9038b45968c76d5f"

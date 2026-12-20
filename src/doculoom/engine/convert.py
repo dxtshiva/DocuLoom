@@ -179,11 +179,11 @@ def _flattened(pdf, folder, cancelled):
     return out
 
 
-def _word_document(source, stem, folder, on_page, cancelled):
+def _word_document(source, stem, folder, opts, on_page, cancelled):
     """Make a .docx from a PDF and return (file, name) pairs and a note."""
     pdf, _ = _chosen_pages(source, folder, cancelled)
     out = folder / "layout.docx"
-    note = pdf_to_docx(_flattened(pdf, folder, cancelled), out, on_page, cancelled)
+    note = pdf_to_docx(_flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force)
     return [(out, f"{stem}.docx")], note
 
 
@@ -214,7 +214,7 @@ def convert_file(source, out_dir, target, work, opts=None, output_password="", d
         elif classify(source.path) == "image":
             staged = _picture(source, original.stem, target, folder)
         elif target == "docx":
-            staged, note = _word_document(source, original.stem, folder, on_page, cancelled)
+            staged, note = _word_document(source, original.stem, folder, opts or Options(), on_page, cancelled)
         elif target in PAGE_DEVICES:
             staged = _page_pictures(source, original.stem, target, folder, dpi, on_page, cancelled)
         else:

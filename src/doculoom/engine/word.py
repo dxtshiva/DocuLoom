@@ -7,10 +7,15 @@ from dataclasses import dataclass
 import pdfplumber
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from pdfminer.layout import LTChar, LTContainer, LTImage, LTTextBox, LTTextLine
+from PIL import Image, ImageFilter
 
+from doculoom.engine import ocr
 from doculoom.engine.kinds import Cancelled, ConversionError
+from doculoom.engine.textlayer import SCAN_PICTURE, why_ocr
 
 # Characters Word cannot store, and placeholders for glyphs that have no text.
 UNUSABLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]|\(cid:\d+\)")
@@ -20,6 +25,18 @@ FULL_PAGE = 0.85
 NARROWEST_COLUMN = 0.35
 SIMPLIFIED = "Layout is simplified, so check the result"
 PICTURES_ONLY = "This PDF has no text, only pictures"
+OCR_DPI = 300
+OCR_PIXELS = 40_000_000
+LOW_SCAN_DPI = 130
+ENLARGED_DPI = 200
+SHARPEN_PERCENT = 80
+LOW_CONFIDENCE = 70
+COMPLEX_FONT = "Nirmala UI"
+# The first code point of each 128-character block of Indian scripts, and its language.
+INDIC_LANGUAGES = {
+    0x0900: "hi-IN", 0x0980: "bn-IN", 0x0A00: "pa-IN", 0x0A80: "gu-IN", 0x0B00: "or-IN", 0x0B80: "ta-IN",
+    0x0C00: "te-IN", 0x0C80: "kn-IN", 0x0D00: "ml-IN",
+}
 
 
 @dataclass
@@ -182,16 +199,64 @@ def _read_page(page):
     return blocks
 
 
+def _set_script(run):
+    """Give a run of Indian-script text its complex-script font, size, weight, and language."""
+    block = next((ord(char) & ~0x7F for char in run.text if ord(char) & ~0x7F in INDIC_LANGUAGES), None)
+    if block is None:
+        return
+    properties = run._element.get_or_add_rPr()
+    properties.get_or_add_rFonts().set(qn("w:cs"), COMPLEX_FONT)
+    run.font.cs_bold, run.font.cs_italic = run.bold, run.italic
+    size = properties.find(qn("w:sz"))
+    if size is not None:
+        complex_size = OxmlElement("w:szCs")
+        complex_size.set(qn("w:val"), size.get(qn("w:val")))
+        size.addnext(complex_size)
+    language = OxmlElement("w:lang")
+    language.set(qn("w:bidi"), INDIC_LANGUAGES[block])
+    properties.append(language)
+
+
+def _add_runs(paragraph, runs):
+    for text, (bold, italic, size) in runs:
+        run = paragraph.add_run(text)
+        run.bold, run.italic = bold or None, italic or None
+        run.font.size = Pt(size)
+        _set_script(run)
+
+
+def _number_from(document, paragraph, start):
+    """Start a new numbered list at this paragraph and return its numbering id."""
+    numbering = document.part.numbering_part.element
+    style_id = paragraph.style.element.pPr.numPr.numId.val
+    number = numbering.add_num(numbering.num_having_numId(style_id).abstractNumId.val)
+    number.add_lvlOverride(ilvl=0).add_startOverride(start)
+    return number.numId
+
+
+def _add_list_item(document, block, numbers):
+    """Add a bulleted or numbered paragraph. numbers holds the numbering id of each open list level."""
+    kind, level, start, runs = block.data
+    name = "List Bullet" if kind == "bullet" else "List Number"
+    paragraph = document.add_paragraph(style=f"{name} 2" if level else name)
+    _add_runs(paragraph, runs)
+    if kind == "number":
+        if level not in numbers:
+            numbers[level] = _number_from(document, paragraph, start)
+        properties = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+        properties.get_or_add_ilvl().val = 0
+        properties.get_or_add_numId().val = numbers[level]
+    return paragraph
+
+
 def _add_text(document, block, body_size, page_width):
     size = max(style[2] for _, style in block.data)
     length = sum(len(text) for text, _ in block.data)
     level = 1 if size >= body_size * 1.5 else 2 if size >= body_size * 1.2 else 0
     paragraph = document.add_heading(level=level) if level and length < 200 else document.add_paragraph()
-    for text, (bold, italic, run_size) in block.data:
-        run = paragraph.add_run(text)
-        run.bold, run.italic = bold or None, italic or None
-        run.font.size = Pt(run_size)
-        if paragraph.style.name.startswith("Heading"):
+    _add_runs(paragraph, block.data)
+    if paragraph.style.name.startswith("Heading"):
+        for run in paragraph.runs:
             run.font.color.rgb = RGBColor(0, 0, 0)
     x0, x1 = block.box[0], block.box[2]
     if abs((x0 + x1) / 2 - page_width / 2) < page_width * 0.02 and x0 > page_width * 0.2:
@@ -203,7 +268,10 @@ def _add_table(document, rows):
     table = document.add_table(rows=len(rows), cols=max(len(row) for row in rows), style="Table Grid")
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
-            table.cell(r, c).text = UNUSABLE.sub("", value or "")
+            cell = table.cell(r, c)
+            cell.text = UNUSABLE.sub("", value or "")
+            for run in cell.paragraphs[0].runs:
+                _set_script(run)
 
 
 def _margin(margin, width):
@@ -234,6 +302,7 @@ def _write(pages, out):
     normal.font.size = Pt(body_size)
     normal.paragraph_format.space_after = Pt(6)
     previous = None
+    numbers = {}
     for width, height, blocks in pages:
         new_page = previous is not None
         if previous != (width, height):
@@ -243,8 +312,12 @@ def _write(pages, out):
             _set_page(document.sections[-1], width, height, _margin(margin, width))
         previous = (width, height)
         for block in blocks:
+            if block.kind != "list":
+                numbers.clear()
             if block.kind == "text":
                 paragraph = _add_text(document, block, body_size, width)
+            elif block.kind == "list":
+                paragraph = _add_list_item(document, block, numbers)
             elif block.kind == "picture":
                 document.add_picture(io.BytesIO(block.data),
                                      width=Pt(min(block.box[2] - block.box[0], width - 2 * _margin(margin, width))))
@@ -258,19 +331,114 @@ def _write(pages, out):
     document.save(out)
 
 
-def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False):
-    """Convert an unencrypted PDF and return a note about the result."""
-    pages = []
-    with pdfplumber.open(src, laparams={"all_texts": True}) as pdf:
-        for number, page in enumerate(pdf.pages, 1):
-            if cancelled():
-                raise Cancelled()
-            pages.append((page.width, page.height, _read_page(page)))
-            page.close()
-            if on_page:
-                on_page(number)
+def _scan_blocks(items, width, height, points):
+    """Return the parts read from a page picture as blocks in PDF coordinates."""
+    blocks = []
+    for item in items:
+        left, top, right, bottom = item.box
+        box = (left * points, height - bottom * points, right * points, height - top * points)
+        size = min(max(round(item.size * 2) / 2, 6), 48)
+        runs = [[UNUSABLE.sub("", item.text), (False, False, size)]]
+        if item.kind == "table":
+            blocks.append(Block("table", box, item.rows))
+        elif item.kind in ("picture", "formula"):
+            blocks.append(Block("picture", box, item.data))
+        elif item.kind == "text":
+            blocks.append(Block("text", box, runs))
+        else:
+            blocks.append(Block("list", box, (item.kind, item.level, item.start, runs)))
+    return blocks
+
+
+def _page_picture(page, dpi):
+    """Return (picture, DPI, whether it was enlarged) of a page for text recognition.
+
+    A page that is mostly a scan of few dots is enlarged from the scan's own dots and sharpened.
+    """
+    largest = max(page.images, key=lambda picture: picture["width"] * picture["height"], default=None)
+    if largest and largest["width"] * largest["height"] > SCAN_PICTURE * page.width * page.height:
+        source = max(largest["srcsize"]) / max(largest["width"], largest["height"]) * 72
+        if source < LOW_SCAN_DPI:
+            target = min(ENLARGED_DPI, dpi)
+            native = page.to_image(resolution=round(source), antialias=False).original.convert("RGB")
+            size = (round(native.width * target / source), round(native.height * target / source))
+            sharpen = ImageFilter.UnsharpMask(radius=3 * target / 300, percent=SHARPEN_PERCENT, threshold=0)
+            return native.resize(size, Image.Resampling.LANCZOS).filter(sharpen), target, True
+    return page.to_image(resolution=dpi).original, dpi, False
+
+
+def _ocr_page(reader, page, languages):
+    """Return (width, height, blocks, mean confidence, whether it holds formulas) of a page read from its picture.
+
+    Return None when no text is found on it.
+    """
+    from doculoom.engine import scan
+
+    inches = page.width * page.height / 72 ** 2
+    dpi = min(OCR_DPI, int((OCR_PIXELS / inches) ** 0.5))
+    picture, dpi, enlarged = _page_picture(page, dpi)
+    image, items, _ = scan.read_page(reader, picture, dpi, languages, enlarged)
+    if not any(item.kind != "picture" and (item.text or any(map(any, item.rows))) for item in items):
+        return None
+    points = 72 / dpi
+    width, height = image.width * points, image.height * points
+    sure = [item.confidence for item in items if item.text]
+    formulas = any(item.kind == "formula" for item in items)
+    return width, height, _scan_blocks(items, width, height, points), sum(sure) / len(sure) if sure else 100, formulas
+
+
+def _numbers(pages):
+    return ", ".join(map(str, pages))
+
+
+def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", force_ocr=False):
+    """Convert an unencrypted PDF and return a note about the result.
+
+    languages holds Tesseract model codes joined with "+"; when empty they are chosen from each page's script.
+    """
+    pages, recognised, unsure, failed, pictured = [], [], [], [], []
+    reader = None
+    try:
+        with pdfplumber.open(src, laparams={"all_texts": True}) as pdf:
+            for number, page in enumerate(pdf.pages, 1):
+                if cancelled():
+                    raise Cancelled()
+                found = None
+                if force_ocr or why_ocr(page):
+                    reader = reader or ocr.Reader(ocr.model_folder())
+                    try:
+                        found = _ocr_page(reader, page, languages)
+                    except ConversionError:
+                        failed.append(number)
+                if found:
+                    width, height, blocks, confidence, formulas = found
+                    recognised.append(number)
+                    if formulas:
+                        pictured.append(number)
+                    if confidence < LOW_CONFIDENCE:
+                        unsure.append(number)
+                else:
+                    width, height, blocks = page.width, page.height, _read_page(page)
+                pages.append((width, height, blocks))
+                page.close()
+                if on_page:
+                    on_page(number)
+    finally:
+        if reader:
+            reader.close()
     kinds = {block.kind for _, _, blocks in pages for block in blocks}
     if not kinds:
         raise ConversionError("No text found in this PDF")
     _write(pages, out)
-    return PICTURES_ONLY if kinds == {"picture"} else SIMPLIFIED
+    if kinds == {"picture"} and not failed:
+        return PICTURES_ONLY
+    notes = [SIMPLIFIED]
+    if recognised:
+        notes.append(f"Text recognition read {len(recognised)} of {len(pages)} pages")
+    if pictured:
+        notes.append(f"Formulas kept as pictures on page {_numbers(pictured)}")
+    if unsure:
+        notes.append(f"Low confidence on page {_numbers(unsure)}")
+    if failed:
+        notes.append(f"Text recognition failed on page {_numbers(failed)}")
+    return "; ".join(notes)

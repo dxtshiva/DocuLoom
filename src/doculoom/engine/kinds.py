@@ -52,6 +52,8 @@ class Options:
     text_pt: int = 10
     text_page_numbers: bool = False
     bookmarks: bool = True
+    ocr_languages: str = ""
+    ocr_force: bool = False
 
 
 @dataclass

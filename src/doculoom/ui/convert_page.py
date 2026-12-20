@@ -1,7 +1,8 @@
 """The Convert page."""
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtWidgets import QComboBox, QFileDialog, QSpinBox
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QMenu, QSpinBox, QToolButton
 
 from doculoom.ui.compression_card import DPI_RANGE
 from doculoom.ui.merge_page import FilePage
@@ -18,6 +19,7 @@ FORMATS = (
 )
 PAGE_IMAGE_FORMATS = ("jpg", "png", "tiff")
 DEFAULT_DPI = 150
+OCR_LANGUAGES = (("English", "eng"), ("Hindi", "hin"))
 
 
 class ConvertPage(FilePage):
@@ -38,6 +40,22 @@ class ConvertPage(FilePage):
         self.dpi.setValue(DEFAULT_DPI)
         self._output_form.addRow("Format", self.format)
         self._output_form.addRow("Resolution", self.dpi)
+        self.language = QToolButton()
+        self.language.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.language)
+        self.languages = []
+        for label, code in OCR_LANGUAGES:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setData(code)
+            action.toggled.connect(self._languages_changed)
+            self.languages.append(action)
+        self.language.setMenu(menu)
+        self.force_ocr = QCheckBox("Scan every page")
+        self.force_ocr.setToolTip("Read each PDF page from its picture, even when the PDF already holds text")
+        self._output_form.addRow("Language", self.language)
+        self._output_form.addRow("", self.force_ocr)
+        self._languages_changed()
         self.settings = MergeOptions()
         self.page_cards = self.settings.cards[:2]
         super().__init__([output, *self.page_cards])
@@ -50,7 +68,19 @@ class ConvertPage(FilePage):
             card.setVisible(target == "pdf")
         self.protect.frame.setEnabled(target == "pdf")
         self._output_form.setRowVisible(self.dpi, target in PAGE_IMAGE_FORMATS)
+        self._output_form.setRowVisible(self.language, target == "docx")
+        self._output_form.setRowVisible(self.force_ocr, target == "docx")
         self.files.set_target(target)
+
+    def _languages_changed(self):
+        chosen = [action.text() for action in self.languages if action.isChecked()]
+        self.language.setText(", ".join(chosen) or "Automatic")
+
+    def options(self):
+        """Return the output settings chosen on this page."""
+        chosen = sorted((action.data() for action in self.languages if action.isChecked()), key="eng".__eq__)
+        codes = "+".join(chosen)
+        return replace(self.settings.options(), ocr_languages=codes, ocr_force=self.force_ocr.isChecked())
 
     def start(self):
         if not self.confirm():
@@ -64,7 +94,7 @@ class ConvertPage(FilePage):
         """Return the progress popup that converts the listed files into out_dir."""
         left_out = [f"{name}: {status}" for name, status in self.files.unusable()]
         worker = ConvertWorker(
-            self.files.entries(), out_dir, self.format.currentData(), self.settings.options(), self.protect.value(),
+            self.files.entries(), out_dir, self.format.currentData(), self.options(), self.protect.value(),
             self.dpi.value(),
         )
 

@@ -57,7 +57,8 @@ In a kept Office file only the pictures are resized and recompressed; text, vide
 | Text files | PDF |
 
 - PDF to images gives one picture per page, named `report_01.jpg`, at the chosen DPI. Double-click the **Pages** cell to convert only some pages.
-- PDF to Word is done by DocuLoom itself. It keeps paragraphs, headings, bold and italic, pictures, filled form values, and tables that have drawn lines. Columns are read one after the other. Lists become ordinary lines, fonts are replaced, drawings made of lines and shapes are not copied, and a scanned page becomes a picture, so check the result.
+- PDF to Word is done by DocuLoom itself. It keeps paragraphs, headings, bold and italic, pictures, filled form values, and tables that have drawn lines. Columns are read one after the other. Lists in a PDF's own text become ordinary lines, fonts are replaced, and drawings made of lines and shapes are not copied, so check the result.
+- A page without usable text, such as a scan, is read with text recognition on this computer: Tesseract, with RapidOCR as a second reader for English pages Tesseract is not sure of. English and Hindi are offered under **Language**; **Automatic** picks the model from the script on the page. Paragraphs, bulleted and numbered lists, and tables drawn with lines become Word text, lists, and tables. Formulas on such pages are kept as pictures. **Scan every page** reads all pages this way.
 - Excel to CSV gives one UTF-8 file per visible sheet, named `book_Sheet1.csv`. Numbers are written as stored, in full precision, and dates as year-month-day; hidden sheets are skipped and the result says so. With LibreOffice, a sheet name holding `< > " |` cannot be exported.
 - PDF to text keeps Hindi, Arabic, Hebrew, and other complex scripts by reading the text layer of the PDF.
 - A `.txt` file with Hindi, Arabic, Hebrew, or another complex script is drawn as shapes with a hidden text layer, so search and copy give the right letters. Markdown, HTML, and CSV files with these scripts look right, but search and copy in the PDF can lose letters.
@@ -88,6 +89,7 @@ Requires Windows 10 or 11 and Python 3.14.
 py -3.14 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .\fetch-ghostscript.ps1
+.\fetch-ocr-models.ps1
 .venv\Scripts\python -m doculoom
 ```
 
@@ -124,6 +126,7 @@ This downloads the release files into `releases\v0.2.0\github` and checks them a
 
 - `src\doculoom\engine` converts, merges, compresses, and repairs files.
 - `vendor\ghostscript` holds the Ghostscript files fetched by `fetch-ghostscript.ps1` (not committed).
+- `vendor\ocr` holds the text recognition models fetched by `fetch-ocr-models.ps1` (not committed).
 - `src\doculoom\ui` holds the window: file list, options panel, progress popup, workers, theme.
 - `assets` holds the icon, file-type icons, and the Inter font. See `THIRD_PARTY_NOTICES.md`.
 
