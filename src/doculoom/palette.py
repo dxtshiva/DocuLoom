@@ -14,6 +14,7 @@ ICON_COLOURS = {
     "powerpoint": "#DB6E27",
     "text": "#858580",
     "locked": "#B97D00",
+    "pencil": "#8A8F98",
 }
 
 # Status text colours as (light theme, dark theme).

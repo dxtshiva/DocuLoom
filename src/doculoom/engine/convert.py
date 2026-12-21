@@ -167,7 +167,7 @@ def _picture(source, stem, target, folder):
     return staged
 
 
-def _flattened(pdf, folder, cancelled):
+def flattened(pdf, folder, cancelled):
     """Return a PDF with form values, stamps, and text notes drawn into the page content."""
     drawn = ("/Widget", "/FreeText", "/Stamp")
     if not any(note.get_object().get("/Subtype") in drawn
@@ -183,7 +183,7 @@ def _word_document(source, stem, folder, opts, on_page, cancelled):
     """Make a .docx from a PDF and return (file, name) pairs and a note."""
     pdf, _ = _chosen_pages(source, folder, cancelled)
     out = folder / "layout.docx"
-    note = pdf_to_docx(_flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force)
+    note = pdf_to_docx(flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force)
     return [(out, f"{stem}.docx")], note
 
 

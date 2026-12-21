@@ -150,7 +150,7 @@ def test_skipped_file_stays_marked_and_its_status_reopens_the_dialog(tmp_path):
     files.tree.itemClicked.emit(item, status)
     wait_until(lambda: item.text(status) == "Ready")
     assert asked == [["a.pdf"], ["a.pdf"]]
-    assert item.text(files.column("pages")) == "2"
+    assert item.text(files.column("pages")) == "All pages"
     assert [source.password for source in files.sources()] == ["secret"]
 
 

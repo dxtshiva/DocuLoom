@@ -11,7 +11,7 @@ from doculoom import palette
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3])) / "assets"
 ICON_FILES = {
     "pdf": "file-type-pdf", "image": "photo", "word": "file-text", "excel": "file-spreadsheet",
-    "powerpoint": "presentation", "text": "file-type-txt", "locked": "lock",
+    "powerpoint": "presentation", "text": "file-type-txt", "locked": "lock", "pencil": "pencil",
 }
 _cache = {}
 

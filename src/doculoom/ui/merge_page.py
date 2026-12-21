@@ -34,6 +34,7 @@ class FilePage(QWidget):
     mode = "merge"
     action = "Merge"
     protect_note = ""
+    accepted = engine.SUPPORTED_EXT
 
     def __init__(self, cards, buttons=()):
         super().__init__()
@@ -41,6 +42,8 @@ class FilePage(QWidget):
         self.files = FileList(self.mode)
 
         actions = [("Add files", self.choose_files), ("Remove", self.files.remove_selected), ("Clear", self.files.clear)]
+        if self.mode != "compress":
+            actions.append(("Pages…", self.choose_pages))
         left = QVBoxLayout()
         left.setSpacing(12)
         bar = toolbar(actions + [(label, callback) for label, callback in buttons])
@@ -100,11 +103,15 @@ class FilePage(QWidget):
         self.action_button.setEnabled(ready > 0 and pending == 0)
 
     def choose_files(self):
-        patterns = " ".join(f"*{ext}" for ext in sorted(engine.SUPPORTED_EXT))
+        patterns = " ".join(f"*{ext}" for ext in sorted(self.accepted))
         paths, _ = QFileDialog.getOpenFileNames(self, "Add files", str(self.last_dir), f"Supported files ({patterns})")
         if paths:
             self.last_dir = Path(paths[0]).parent
             self.files.add_files(paths)
+
+    def choose_pages(self):
+        if not self.files.choose_pages():
+            prompts.warn(self, "Pages", "Select a file that has pages to choose from.")
 
     def confirm(self):
         problem = self.protect.problem()

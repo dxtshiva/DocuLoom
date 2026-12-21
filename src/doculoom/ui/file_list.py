@@ -12,20 +12,23 @@ from PySide6.QtWidgets import (
 )
 
 from doculoom import engine, palette
-from doculoom.ui import filetypes, prompts, resources, workers
+from doculoom.ui import filetypes, pages_dialog, prompts, resources, workers
 
 (PATH, KIND, PAGES, RANGE, LEVEL, JOB, KEY, USABLE, FEATURES, REPAIRABLE, PROMPTED, WORK, CHECKED,
- LOCKED, PASSWORD, ASKED) = (Qt.ItemDataRole.UserRole + n for n in range(16))
+ LOCKED, PASSWORD, ASKED, COUNTED) = (Qt.ItemDataRole.UserRole + n for n in range(17))
 NAME, TYPE, PAGES_COLUMN, STATUS = range(4)
 COLUMNS = {
     "merge": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
     "convert": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
+    "pages": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
     "compress": [("name", "Name", 0), ("type", "Type", 90), ("original", "Original size", 120),
                  ("compressed", "Compressed size", 140), ("status", "Status", 160)],
 }
 ROW_HEIGHT = 56
 ICON_SIZE = 28
 PAD = 14
+PENCIL_SIZE = 14
+ALL_PAGES = "All pages"
 HOVER_DELAY_MS = 500
 PREVIEW_CACHE_SIZE = 24
 PREVIEW_KINDS = ("pdf", "image")
@@ -56,7 +59,8 @@ class RowDelegate(QStyledItemDelegate):
         editor = QLineEdit(parent)
         editor.setPlaceholderText("All pages")
         editor.setToolTip("For example 1-3,5,8-. A missing first page means page 1 and a missing last page means "
-                          "the last page, so a lone - is every page and -3 is pages 1 to 3.")
+                          "the last page, so a lone - is every page and -3 is pages 1 to 3. "
+                          "You can also type odd, even, and last, as in 2-last.")
         return editor
 
     def setEditorData(self, editor, index):
@@ -91,7 +95,15 @@ class RowDelegate(QStyledItemDelegate):
             colour = status_colour(index.siblingAtColumn(NAME).data(LEVEL), option.palette)
         mode = Qt.TextElideMode.ElideMiddle if index.column() == NAME else Qt.TextElideMode.ElideRight
         width = rect.right() - PAD - left
-        text = option.fontMetrics.elidedText(index.data(Qt.ItemDataRole.DisplayRole) or "", mode, width)
+        shown = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        if self.tree.keys[index.column()] == "pages" and item.flags() & Qt.ItemFlag.ItemIsEditable:
+            width -= PENCIL_SIZE + 6
+            resources.file_icon("pencil", PENCIL_SIZE).paint(
+                painter, QRect(rect.right() - PAD - PENCIL_SIZE, rect.center().y() - PENCIL_SIZE // 2,
+                               PENCIL_SIZE, PENCIL_SIZE))
+            if shown == ALL_PAGES:
+                colour = option.palette.placeholderText().color()
+        text = option.fontMetrics.elidedText(shown, mode, width)
         painter.setFont(option.font)
         painter.setPen(colour)
         painter.drawText(QRect(left, rect.top(), width, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
@@ -206,6 +218,7 @@ class FileList(QFrame):
         super().__init__()
         self.mode = mode
         self.target = ""
+        self.range_check = None
         self.setObjectName("card")
         self.tree = _Tree(COLUMNS[mode])
         layout = QVBoxLayout(self)
@@ -223,6 +236,8 @@ class FileList(QFrame):
         self._cache = OrderedDict()
         self._requested = {}
         self._jobs = {}
+        self._counting = {}
+        self.ask_pages = pages_dialog.ask_pages
         self._next_key = 0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -265,7 +280,7 @@ class FileList(QFrame):
         return [self.tree.topLevelItem(i) for i in range(self.count())]
 
     def _source(self, item):
-        original, work = Path(item.data(NAME, PATH)), item.data(NAME, WORK)
+        original, work = Path(item.data(NAME, PATH)), item.data(NAME, WORK) or item.data(NAME, COUNTED)
         return engine.Source(
             Path(work) if work else original, item.data(NAME, RANGE) or "", original if work else None,
             item.data(NAME, PASSWORD) or "",
@@ -273,16 +288,23 @@ class FileList(QFrame):
 
     def _blocked(self, item):
         """Return why the row cannot be turned into the target format, or an empty string."""
+        if self.mode == "pages":
+            return "" if item.data(NAME, KIND) == "pdf" else "Only PDFs"
         return engine.why_not(Path(item.data(NAME, PATH)), self.target) if self.target else ""
 
-    @staticmethod
-    def _range_error(item):
+    def _range_error(self, item):
         """Return why the page range of the row is not valid, or an empty string."""
         pages = item.data(NAME, PAGES)
         if pages is None:
             return ""
+        return self._problem(item.data(NAME, RANGE) or "", pages)
+
+    def _problem(self, spec, total):
+        """Return why the page selection is not valid for a file of this many pages, or an empty string."""
+        if self.range_check:
+            return self.range_check(spec, total)
         try:
-            engine.parse_pages(item.data(NAME, RANGE) or "", pages)
+            engine.parse_pages(spec, total)
         except ValueError as exc:
             return str(exc)
         return ""
@@ -326,6 +348,12 @@ class FileList(QFrame):
                 item.setData(NAME, LEVEL, "warn")
                 self.set_cell(item, "status", "Repaired copy is gone")
                 self.tree.viewport().update()
+            counted = item.data(NAME, COUNTED)
+            if counted and not Path(counted).exists():
+                for role, value in ((COUNTED, None), (PAGES, None), (RANGE, "")):
+                    item.setData(NAME, role, value)
+                self._show_status(item)
+                self._refresh_pages(item)
 
     def entries(self):
         """Return (key, Source) for every file that can be processed."""
@@ -348,6 +376,11 @@ class FileList(QFrame):
             [item.text(NAME) for item in usable if feature in (item.data(NAME, FEATURES) or [])]
             for feature in ("signed", "restricted")
         )
+
+    def names_with(self, feature):
+        """Return the names of the files that can be processed and have the feature, such as "form"."""
+        return [item.text(NAME) for item in self._items()
+                if self._usable(item) and feature in (item.data(NAME, FEATURES) or [])]
 
     def set_outcome(self, key, status, level, size=None):
         """Show the result of processing on the row with this key."""
@@ -394,10 +427,15 @@ class FileList(QFrame):
 
     def _check_done(self, job, result):
         item = self._jobs.pop(job, None)
+        then = self._counting.pop(job, None)
         if item is None:
-            if result.repaired:
-                with contextlib.suppress(OSError):
-                    Path(result.repaired).unlink()
+            for leftover in (result.repaired, result.counted):
+                if leftover:
+                    with contextlib.suppress(OSError):
+                        Path(leftover).unlink()
+            return
+        if then is not None:
+            self._count_done(item, result, then)
             return
         if item.data(NAME, USABLE) and not result.usable:
             result = workers.CheckResult(item.data(NAME, PAGES), "warn", "Repair failed", usable=True,
@@ -420,11 +458,11 @@ class FileList(QFrame):
         if result.repaired:
             item.setData(NAME, WORK, str(result.repaired))
         self._show_status(item)
-        self.set_cell(item, "pages", self._pages_text(item))
         icon = "locked" if result.locked else filetypes.describe(Path(item.data(NAME, PATH)))[1]
         item.setIcon(NAME, resources.file_icon(icon))
-        if item.data(NAME, KIND) == "pdf" and result.usable and self.mode != "compress":
+        if result.usable and self._selectable(item.data(NAME, KIND), result.pages):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+        self._refresh_pages(item)
         self.tree.viewport().update()
         self._notify()
         if not self.pending():
@@ -461,8 +499,76 @@ class FileList(QFrame):
         self.set_cell(item, "status", "Checking…")
         self._start(item, self.inspector.submit(Path(item.data(NAME, PATH)), password))
 
+    def _selectable(self, kind, pages):
+        """Return whether a file of this kind can have its pages chosen in this tool."""
+        if self.mode == "compress":
+            return False
+        if kind == "pdf":
+            return True
+        return self.mode == "merge" and (kind == "office" or (kind == "image" and (pages or 0) > 1))
+
+    def _count(self, item, then):
+        """Convert a file in the background to learn its page count, then edit the cell or open the window."""
+        folder = Path(self.workdir.name) / f"{item.data(NAME, KEY)}-counted"
+        folder.mkdir(exist_ok=True)
+        item.setData(NAME, LEVEL, "busy")
+        self.set_cell(item, "status", "Counting pages…")
+        self.set_cell(item, "pages", "…")
+        job = self.inspector.submit_count(Path(item.data(NAME, PATH)), folder)
+        self._counting[job] = then
+        self._start(item, job)
+        self._notify()
+
+    def _count_done(self, item, result, then):
+        if result.counted:
+            item.setData(NAME, COUNTED, str(result.counted))
+            item.setData(NAME, PAGES, result.pages)
+            item.setData(NAME, LEVEL, item.data(NAME, CHECKED)[0])
+            self._show_status(item)
+        else:
+            item.setData(NAME, USABLE, False)
+            item.setData(NAME, CHECKED, (result.level, result.message))
+            item.setData(NAME, LEVEL, result.level)
+            self._show_status(item)
+        self._refresh_pages(item)
+        self.tree.viewport().update()
+        self._notify()
+        if not self.pending():
+            QTimer.singleShot(0, self._after_checks)
+        if result.counted and then == "dialog":
+            self._open_pages_dialog(item)
+        elif result.counted and then == "edit":
+            self.tree.editItem(item, self.column("pages"))
+
+    def choose_pages(self, item=None):
+        """Open the page window for a row, or for the selected row; return False when no row can be used."""
+        item = item or next(iter(self.tree.selectedItems()), None)
+        if item is None or not item.flags() & Qt.ItemFlag.ItemIsEditable or self.pending():
+            return False
+        if item.data(NAME, PAGES) is None:
+            self._count(item, "dialog")
+        else:
+            self._open_pages_dialog(item)
+        return True
+
+    def _open_pages_dialog(self, item):
+        total = item.data(NAME, PAGES)
+        spec = self.ask_pages(self, item.text(NAME), total, item.data(NAME, RANGE) or "",
+                              lambda text: self._problem(text, total))
+        if spec is not None:
+            self._commit_range(item, spec)
+
     def _item_clicked(self, item, column):
-        if column != self.column("status") or self.pending():
+        if self.pending():
+            return
+        if column == self.column("pages") and self.mode != "compress":
+            if item.flags() & Qt.ItemFlag.ItemIsEditable and item.data(NAME, LEVEL) != "busy":
+                if item.data(NAME, PAGES) is None:
+                    self._count(item, "edit")
+                else:
+                    self.tree.editItem(item, column)
+            return
+        if column != self.column("status"):
             return
         if item.data(NAME, LOCKED):
             self._ask_for_passwords([i for i in self._items() if i.data(NAME, LOCKED)])
@@ -498,25 +604,39 @@ class FileList(QFrame):
         spec = item.data(NAME, RANGE) or ""
         if spec:
             return ", ".join(part.strip() for part in spec.split(",") if part.strip())
+        if item.flags() & Qt.ItemFlag.ItemIsEditable:
+            return ALL_PAGES
         pages = item.data(NAME, PAGES)
         return "–" if pages is None else str(pages)
+
+    def _refresh_pages(self, item):
+        """Show the pages of a row and what clicking its cell does."""
+        self.set_cell(item, "pages", self._pages_text(item))
+        if "pages" not in self.tree.keys:
+            return
+        tip = ""
+        if item.flags() & Qt.ItemFlag.ItemIsEditable:
+            pages = item.data(NAME, PAGES)
+            tip = "Click to choose pages" if pages is None else f"{pages} page{'s' if pages != 1 else ''}. Click to choose pages"
+        item.setToolTip(self.column("pages"), tip)
 
     def _commit_range(self, item, text):
         if item.data(NAME, PAGES) is None:
             return
         item.setData(NAME, RANGE, text.strip())
         self._show_status(item)
-        self.set_cell(item, "pages", self._pages_text(item))
+        self._refresh_pages(item)
         self.state_changed.emit()
 
     def _forget(self, item):
         job = item.data(NAME, JOB)
         self.inspector.cancel(job)
         self._jobs.pop(job, None)
-        work = item.data(NAME, WORK)
-        if work:
-            with contextlib.suppress(OSError):
-                Path(work).unlink()
+        self._counting.pop(job, None)
+        for leftover in (item.data(NAME, WORK), item.data(NAME, COUNTED)):
+            if leftover:
+                with contextlib.suppress(OSError):
+                    Path(leftover).unlink()
 
     def remove_selected(self):
         self.tree._set_hover(None)

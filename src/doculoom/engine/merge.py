@@ -1,14 +1,13 @@
 """Convert sources to PDF and merge them into one file."""
-import itertools
 import os
 import tempfile
 from pathlib import Path
 
-from pypdf import PdfWriter
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+from pypdf.generic import NameObject
 
+from doculoom.engine.copying import Writer, append_pages, drop_pages
 from doculoom.engine.images import image_to_pdf
-from doculoom.engine.mergeparts import copy_attachments, labels_of, open_action, prefix_destinations
+from doculoom.engine.mergeparts import copy_attachments, open_action
 from doculoom.engine.kinds import Cancelled, ConversionError, MergeResult, Options, classify, describe_error
 from doculoom.engine.office import office_to_pdf
 from doculoom.engine.pages import large_streams, open_pdf, parse_pages
@@ -35,67 +34,9 @@ def to_pdf(src, workdir, opts, cancelled=lambda: False):
     return out
 
 
-class _Writer(PdfWriter):
-    """PdfWriter that calls on_page after each page it adds."""
-
-    on_page = None
-
-    def add_page(self, page, excluded_keys=()):
-        added = super().add_page(page, excluded_keys)
-        if self.on_page:
-            self.on_page()
-        return added
-
-
-def _runs(pages):
-    """Split a page list into runs that hold each page only once."""
-    run = []
-    for page in pages:
-        if page in run:
-            yield run
-            run = []
-        run.append(page)
-    if run:
-        yield run
-
-
-def _prepare_form(reader, names):
-    """Ready a file's form for copying and return whether viewers must redraw its fields.
-
-    Signature and XFA entries are left out. A form whose field names are already
-    in names is grouped under a new name, and names is updated.
-    """
-    acro = reader.root_object.get("/AcroForm")
-    acro = None if acro is None else acro.get_object()
-    if not isinstance(acro, DictionaryObject):
-        return False
-    for key in ("/SigFlags", "/XFA"):
-        acro.pop(key, None)
-    listed = acro.get("/Fields", ArrayObject()).get_object()
-    fields = ArrayObject(
-        field for field in (listed if isinstance(listed, ArrayObject) else [])
-        if isinstance(field.get_object(), DictionaryObject) and field.get_object().get("/FT") != "/Sig"
-    )
-    acro[NameObject("/Fields")] = fields
-    own = {str(field.get_object().get("/T")) for field in fields}
-    if own & names:
-        label = next(f"file{n}" for n in itertools.count(2) if f"file{n}" not in names)
-        reader.add_form_topname(label)
-        own = {label}
-    names |= own
-    return bool(acro.get("/NeedAppearances"))
-
-
 def _nothing_merged(skipped):
     """Return the error for a merge with no pages, naming why each file was left out."""
     return ConversionError("\n".join(["No pages to merge"] + [f"{name}: {reason}" for name, reason in skipped]))
-
-
-def _drop_pages(writer, start):
-    """Remove the pages after the first start pages, and what only they used."""
-    while len(writer.pages) > start:
-        writer.remove_page(len(writer.pages) - 1)
-    writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
 
 
 @large_streams
@@ -129,7 +70,7 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
         total = sum(len(pages) for _, pages, _, _ in plan)
         if not total:
             raise _nothing_merged(skipped)
-        writer = _Writer()
+        writer = Writer()
         names, redraw = set(), False
 
         def page_added():
@@ -142,27 +83,22 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
         for index, (pdf, pages, original, source_password) in enumerate(plan):
             start = len(writer.pages)
             try:
-                for run in _runs(pages):
-                    reader = open_pdf(pdf, source_password)
-                    redraw = _prepare_form(reader, names) or redraw
-                    try:
-                        prefix_destinations(reader, f"f{index}-")
-                    except Exception:
-                        pass
-                    writer.append(reader, pages=run, import_outline=False)
-                    given = labels_of(reader, run)
-                    labelled = labelled or given is not None
-                    labels.extend(given if given is not None else [str(page + 1) for page in run])
+                reader, drawn, given, has_labels = append_pages(
+                    writer, lambda: open_pdf(pdf, source_password), pages, names, f"f{index}-")
+                redraw = drawn or redraw
+                labelled = labelled or has_labels
+                labels.extend(given)
             except Cancelled:
                 raise
             except Exception as exc:
-                _drop_pages(writer, start)
+                drop_pages(writer, start)
                 del labels[start:]
                 skipped.append((original.name, describe_error(exc, default="Could not be copied")))
                 continue
             if opts.bookmarks and pages:
                 writer.add_outline_item(title=original.stem, page_number=start)
-            copy_attachments(reader, writer, attached)
+            if reader is not None:
+                copy_attachments(reader, writer, attached)
             jump = jump or open_action(open_pdf(pdf, source_password), pages, writer, start)
         if not writer.pages:
             raise _nothing_merged(skipped)

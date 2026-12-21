@@ -57,6 +57,20 @@ class Options:
 
 
 @dataclass
+class PageSettings:
+    """What the Pages tool does: the operation and the settings of each operation."""
+
+    operation: str = "extract"
+    split_mode: str = "every"
+    split_every: int = 2
+    split_ranges: str = ""
+    angle: int = 90
+    sensitivity: str = "Normal"
+    blanks: int = 1
+    paper: str = "A4"
+
+
+@dataclass
 class CompressResult:
     name: str
     original_size: int

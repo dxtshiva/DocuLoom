@@ -35,6 +35,7 @@ class CheckResult:
     repairable: bool = False
     repaired: Path | None = None
     locked: bool = False
+    counted: Path | None = None
 
 
 @dataclass
@@ -142,6 +143,17 @@ def repair_file(path, out, cancelled, password=""):
     return result
 
 
+def count_pages(path, folder, cancelled):
+    """Convert a Word, Excel, or PowerPoint file into folder and report its page count and the PDF."""
+    try:
+        pdf = engine.to_pdf(path, folder, engine.Options(), cancelled)
+        return CheckResult(len(engine.open_pdf(pdf).pages), "info", "Converted on merge", usable=True, counted=pdf)
+    except engine.Cancelled:
+        raise
+    except Exception as exc:
+        return CheckResult(None, "error", engine.describe_error(exc))
+
+
 def render_preview(path, kind, ratio, password="", cancelled=lambda: False):
     """Render a first-page or image preview that fits the preview box, or return None."""
     box = QSize(round(PREVIEW_BOX.width() * ratio), round(PREVIEW_BOX.height() * ratio))
@@ -189,8 +201,10 @@ class _FileTask(QRunnable):
                 self.owner.done.emit(self.job, result)
             except RuntimeError:
                 pass  # Ignore results that arrive after the owner is deleted.
-        elif getattr(result, "repaired", None):
-            Path(result.repaired).unlink(missing_ok=True)
+        else:
+            for leftover in (getattr(result, "repaired", None), getattr(result, "counted", None)):
+                if leftover:
+                    Path(leftover).unlink(missing_ok=True)
 
 
 class Inspector(QObject):
@@ -215,6 +229,9 @@ class Inspector(QObject):
     def submit(self, path, password=""):
         return self._start(
             lambda job: lambda: check_file(path, lambda: job not in self.alive, password=password))
+
+    def submit_count(self, path, folder):
+        return self._start(lambda job: lambda: count_pages(path, folder, lambda: job not in self.alive))
 
     def submit_repair(self, path, out, password=""):
         return self._start(lambda job: lambda: repair_file(path, out, lambda: job not in self.alive, password))
@@ -417,6 +434,11 @@ class ConvertWorker(_Worker):
     def out_folder(self):
         return self.out_dir
 
+    def convert(self, source, staging, on_page):
+        """Convert one source and return the files written and a note."""
+        return engine.convert_file(
+            source, self.out_dir, self.target, staging, self.opts, self.password, self.dpi, on_page, self.is_cancelled)
+
     def work(self):
         outcome = CompressOutcome(total=len(self.entries))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as staging:
@@ -428,9 +450,8 @@ class ConvertWorker(_Worker):
                 self.report("file", index, len(self.entries), name)
                 try:
                     pages = _page_count(source)
-                    paths, note = engine.convert_file(
-                        source, self.out_dir, self.target, staging, self.opts, self.password, self.dpi,
-                        lambda page: self.report("compress", page, max(pages, page), name), self.is_cancelled)
+                    paths, note = self.convert(
+                        source, staging, lambda page: self.report("compress", page, max(pages, page), name))
                     outcome.items.append((key, name, paths, note, ""))
                 except engine.Cancelled:
                     outcome.cancelled = True
@@ -438,3 +459,17 @@ class ConvertWorker(_Worker):
                 except Exception as exc:
                     outcome.items.append((key, name, [], "", engine.describe_error(exc, self.out_dir)))
         return outcome
+
+
+class PagesWorker(ConvertWorker):
+    """Applies a Pages tool operation to each (key, source) pair and writes the results into a folder."""
+
+    verb = "Processing"
+
+    def __init__(self, entries, out_dir, settings, password=""):
+        super().__init__(entries, out_dir, settings.operation, None, password)
+        self.settings = settings
+
+    def convert(self, source, staging, on_page):
+        return engine.pages_file(
+            source, self.out_dir, staging, self.settings, self.password, on_page, self.is_cancelled)

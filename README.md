@@ -1,6 +1,6 @@
 # DocuLoom
 
-A Windows document suite. **Merge** combines PDFs, images, Office documents, and text files into a single PDF. **Compress** makes smaller copies of them. **Convert** turns them into other formats.
+A Windows document suite. **Merge** combines PDFs, images, Office documents, and text files into a single PDF. **Compress** makes smaller copies of them. **Convert** turns them into other formats. **Pages** splits, extracts, rotates, reorders, and trims the pages of PDFs.
 
 ## Supported files
 
@@ -18,7 +18,7 @@ Word, Excel, and PowerPoint files are converted with Microsoft Office when it is
 ## Using Merge
 
 1. Add files with **Add files** or drag them into the list. Each file is checked in the background and shows its status when done.
-2. Reorder with **Up** and **Down** or by dragging rows. Double-click the **Pages** cell of a PDF to keep only some pages, for example `1-3,5,8-`.
+2. Reorder with **Up** and **Down** or by dragging rows. To keep only some pages, click the **Pages** cell of a PDF, a TIFF with several pages, or a Word, Excel, or PowerPoint file, or select the row and click **Pages…**. Type page numbers and ranges, for example `1-3,5,8-`; `odd`, `even`, and `last` also work, as in `2-last`. A Word, Excel, or PowerPoint file is converted in the background the first time, to count its pages, and that PDF is used by the merge.
 3. Hover a PDF or image row to see a preview of its first page.
 4. Adjust image and text page settings in the right panel.
 5. Click **Merge** once every file is checked, and choose where to save the PDF. A progress window shows the conversion and the pages being copied, then the result.
@@ -56,7 +56,7 @@ In a kept Office file only the pictures are resized and recompressed; text, vide
 | `.ppt` `.pptx` | PDF, PPTX, PPT |
 | Text files | PDF |
 
-- PDF to images gives one picture per page, named `report_01.jpg`, at the chosen DPI. Double-click the **Pages** cell to convert only some pages.
+- PDF to images gives one picture per page, named `report_01.jpg`, at the chosen DPI. Click the **Pages** cell to convert only some pages.
 - PDF to Word is done by DocuLoom itself. It keeps paragraphs, headings, bold and italic, pictures, filled form values, and tables that have drawn lines. Columns are read one after the other. Lists in a PDF's own text become ordinary lines, fonts are replaced, and drawings made of lines and shapes are not copied, so check the result.
 - A page without usable text, such as a scan, is read with text recognition on this computer: Tesseract, with RapidOCR as a second reader for English pages Tesseract is not sure of. English and Hindi are offered under **Language**; **Automatic** picks the model from the script on the page. Paragraphs, bulleted and numbered lists, and tables drawn with lines become Word text, lists, and tables. Formulas on such pages are kept as pictures. **Scan every page** reads all pages this way.
 - Excel to CSV gives one UTF-8 file per visible sheet, named `book_Sheet1.csv`. Numbers are written as stored, in full precision, and dates as year-month-day; hidden sheets are skipped and the result says so. With LibreOffice, a sheet name holding `< > " |` cannot be exported.
@@ -66,6 +66,31 @@ In a kept Office file only the pictures are resized and recompressed; text, vide
 - Text files are read as UTF-8, UTF-16, or UTF-32 when a byte order mark or the zero bytes say so, otherwise as UTF-8, and last in the code page of the computer; the status then reads **Text read as ...**. Files over 60 MB are refused. Page numbers are printed only when **Page numbers** is ticked.
 - A page range may leave out either end: `3-` is page 3 to the last, `-3` is pages 1 to 3, and `-` is every page.
 - **Protect output** applies to PDF results only.
+
+## Using Pages
+
+1. Add PDFs. Other files are marked **Only PDFs** and skipped.
+2. Pick an operation. The **Pages** column of each file then means what the note under the operation says, and a file that needs pages shows what to type.
+3. Click **Pages** and choose a folder. Originals are not changed and existing files are not overwritten; a name already taken gets (2), (3), and so on.
+
+| Operation | Pages column | Setting | Result |
+|---|---|---|---|
+| Extract pages | pages to keep (required) | | `name_extracted.pdf` |
+| Delete pages | pages to remove (required) | | `name_trimmed.pdf` |
+| Split | pages to split (empty is all) | every page, every N pages, or typed ranges such as `1-3,4-9` (the column is then left empty) | `name_part01.pdf`, `name_part02.pdf`, … |
+| Rotate | pages to rotate (empty is all) | 90° right, 180°, 90° left | `name_rotated.pdf` |
+| Reorder pages | the new order, such as `3,1,2` (required); pages not typed follow in their old order; a page typed twice is an error | | `name_reordered.pdf` |
+| Reverse pages | pages to reverse among themselves (empty is all) | | `name_reversed.pdf` |
+| Remove blank pages | pages to check (empty is all) | Strict, Normal, Loose | `name_no-blanks.pdf` |
+| Insert blank pages | pages to insert after, or `end` (required) | how many per place | `name_with-blanks.pdf` |
+| Resize | pages to resize (empty is all) | A4 or Letter | `name_a4.pdf`, `name_letter.pdf` |
+| Two pages per sheet | pages to place, in the order typed (empty is all) | A4 or Letter | `name_2up.pdf` |
+
+- Bookmarks, links, filled form fields, page labels, attached files, and the title and author stay with the pages that are kept. Resize keeps form fields fillable and links working; the scaled page content is cut to the old visible area, and bookmark and link positions inside a page are not moved.
+- Two pages per sheet puts the pages on landscape sheets from left to right, the odd page last on its own. It does not keep bookmarks, links, or notes, and turns form fields into fixed text, so a warning comes first.
+- A blank page is judged from its picture, not its text, with the outer 4% of the page ignored because scanners shade it. **Normal** ignores scanner speckle and edge shading but keeps a page with a page number or a few marks; **Strict** keeps a page with any mark; **Loose** also removes a page that has only a page number or a few words. A page with form fields or notes, or with 10 or more letters or digits of hidden text, is never counted as blank. No file is written when nothing is blank, and the summary names the pages removed.
+- Insert blank pages makes each new page the size of the page before it.
+- **Protect output** applies to every file written, and passwords, repair, and the signed and restricted warnings work as in the other tools. A signature does not survive any operation.
 
 ## Passwords
 
@@ -124,7 +149,7 @@ This downloads the release files into `releases\v0.2.0\github` and checks them a
 
 ## Source layout
 
-- `src\doculoom\engine` converts, merges, compresses, and repairs files.
+- `src\doculoom\engine` converts, merges, compresses, and repairs files, and changes the pages of PDFs (`pageops.py`, with the copying shared with Merge in `copying.py`).
 - `vendor\ghostscript` holds the Ghostscript files fetched by `fetch-ghostscript.ps1` (not committed).
 - `vendor\ocr` holds the text recognition models fetched by `fetch-ocr-models.ps1` (not committed).
 - `src\doculoom\ui` holds the window: file list, options panel, progress popup, workers, theme.

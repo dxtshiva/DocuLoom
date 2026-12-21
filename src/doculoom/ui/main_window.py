@@ -8,6 +8,7 @@ from doculoom.ui import theme
 from doculoom.ui.compress_page import CompressPage
 from doculoom.ui.convert_page import ConvertPage
 from doculoom.ui.merge_page import MergePage
+from doculoom.ui.pages_page import PagesPage
 
 SCHEMES = {"System": Qt.ColorScheme.Unknown, "Light": Qt.ColorScheme.Light, "Dark": Qt.ColorScheme.Dark}
 
@@ -22,15 +23,17 @@ class MainWindow(QMainWindow):
         rail = QListWidget()
         rail.setObjectName("rail")
         rail.setFixedWidth(104)
-        rail.addItems(["Merge", "Compress", "Convert"])
+        rail.addItems(["Merge", "Compress", "Convert", "Pages"])
         rail.setCurrentRow(0)
         self.merge_page = MergePage()
         self.compress_page = CompressPage()
         self.convert_page = ConvertPage()
+        self.pages_page = PagesPage()
         stack = QStackedWidget()
         stack.addWidget(self.merge_page)
         stack.addWidget(self.compress_page)
         stack.addWidget(self.convert_page)
+        stack.addWidget(self.pages_page)
         rail.currentRowChanged.connect(stack.setCurrentIndex)
 
         central = QWidget()
@@ -54,7 +57,7 @@ class MainWindow(QMainWindow):
         self.set_theme(saved if saved in SCHEMES else "System")
 
     def closeEvent(self, event):
-        for page in (self.merge_page, self.compress_page, self.convert_page):
+        for page in (self.merge_page, self.compress_page, self.convert_page, self.pages_page):
             page.files.shutdown()
         super().closeEvent(event)
 
@@ -67,5 +70,5 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         app.setStyleSheet("")
         app.setStyleSheet(theme.STYLESHEET)
-        for page in (self.merge_page, self.compress_page, self.convert_page):
+        for page in (self.merge_page, self.compress_page, self.convert_page, self.pages_page):
             page.files.tree.viewport().update()

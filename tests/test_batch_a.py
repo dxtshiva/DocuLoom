@@ -391,7 +391,7 @@ def test_main_window_close_stops_the_checks(tmp_path, monkeypatch):
     stopped = []
     monkeypatch.setattr(FileList, "shutdown", lambda self: stopped.append(self.mode))
     window.close()
-    assert sorted(stopped) == ["compress", "convert", "merge"]
+    assert sorted(stopped) == ["compress", "convert", "merge", "pages"]
 
 
 # 16: Up and Down at the edges
@@ -738,8 +738,8 @@ def test_tab_order_starts_with_the_toolbar_and_the_list():
         chain.append(widget)
         widget = widget.nextInFocusChain()
     labels = [w.text() for w in chain if isinstance(w, QPushButton)]
-    assert labels[:5] == ["Add files", "Remove", "Clear", "Up", "Down"]
-    assert page.files.tree in chain[:7]
+    assert labels[:6] == ["Add files", "Remove", "Clear", "Pages…", "Up", "Down"]
+    assert page.files.tree in chain[:8]
     assert page.files.tree.accessibleName() == "Files to process"
     assert isinstance(page.action_button, QWidget)
 

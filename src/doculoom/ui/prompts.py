@@ -240,6 +240,19 @@ def confirm_risks(parent, signed, restricted):
     return box.clickedButton() is proceed
 
 
+def confirm_flatten(parent, names):
+    """Warn that the form fields of these files become fixed text and return whether to continue."""
+    box = QMessageBox(
+        QMessageBox.Icon.Warning, "Before you continue",
+        "The form fields in these files will become fixed text, so they can no longer be filled in:\n"
+        + "\n".join(names), parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    proceed = box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return box.clickedButton() is proceed
+
+
 def ask_keep(parent, name, size, target, discard_label="Discard"):
     """Ask whether to keep a result that is larger than the target."""
     box = QMessageBox(

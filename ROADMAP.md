@@ -18,11 +18,15 @@ Capabilities are based on trials with Ghostscript 10.08.1 (official Windows file
 - Convert tool in the side rail: PDF to JPG, PNG, TIFF, Word (simplified layout), and text; images and Office files to PDF or another format of their kind; text files to PDF.
 - Not built: greyscale and PDF/A-2 output (PDF/A output not validated).
 
+## Pages (built)
+
+- Pages tool in the side rail: extract, delete, split, rotate, reorder, reverse, remove and insert blank pages, resize to A4 or Letter, and two pages per sheet. Done with pypdf; Ghostscript only draws form fields into the page before two per sheet.
+- Page selection in Merge: click the Pages cell or use **Pages…**, with `odd`, `even`, and `last`; page counts for Word, Excel, PowerPoint, and multi-page TIFF files.
+
 ## Later stages (order not final)
 
 | Stage | Tool | Capabilities | Limits |
 |---|---|---|---|
-| 2 | Pages | Split, extract pages, resize to A4, two pages per sheet, find blank pages | Rotation is better done with pypdf |
 | 4 | Protect and stamp | Add or remove a password, watermark, title and author | Encryption is RC4 only, not AES; page numbering not yet tried |
 | 5 | Scan and clean | OCR to searchable PDF, remove images | OCR needs a language data file (for example `eng.traineddata`) |
 

@@ -21,9 +21,11 @@ def large_streams(function):
     return wrapper
 
 
-def _number(text):
-    """Return a page number written with the digits 0 to 9 only."""
+def _number(text, total):
+    """Return a page number written with the digits 0 to 9 only, or the last page for "last"."""
     text = text.strip()
+    if text.lower() == "last":
+        return total
     if not (text.isascii() and text.isdigit()):
         raise ValueError
     return int(text)
@@ -33,18 +35,25 @@ def parse_pages(spec, total):
     """Turn a spec such as '1-3,5,8-' into zero-based page indexes.
 
     A missing first page means page 1 and a missing last page means the last page, so '-' is every page and '-3' is 1-3.
+    "last" is the last page, and "odd" and "even" are every odd or even page.
     """
     if not spec.strip():
         return list(range(total))
     pages = []
     for part in spec.split(","):
         part = part.strip()
+        if part.lower() in ("odd", "even"):
+            chosen = range(0 if part.lower() == "odd" else 1, total, 2)
+            if not chosen:
+                raise ValueError(f"Page range '{part}' is outside 1-{total}")
+            pages.extend(chosen)
+            continue
         lo, sep, hi = part.partition("-")
         try:
             if not part:
                 raise ValueError
-            first = _number(lo) if lo.strip() else 1
-            last = (_number(hi) if hi.strip() else total) if sep else first
+            first = _number(lo, total) if lo.strip() else 1
+            last = (_number(hi, total) if hi.strip() else total) if sep else first
         except ValueError:
             raise ValueError(f"Invalid page range '{part}'") from None
         if first < 1 or last > total or first > last:

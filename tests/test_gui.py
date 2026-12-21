@@ -64,7 +64,7 @@ def test_rows_appear_at_once_then_are_checked(tmp_path):
     assert [row(files, i).text(STATUS) for i in range(5)] == [
         "Ready", "Password needed", "Ready", "Converted on merge", "Unsupported file type",
     ]
-    assert [row(files, i).text(PAGES_COLUMN) for i in range(5)] == ["3", "–", "1", "–", "–"]
+    assert [row(files, i).text(PAGES_COLUMN) for i in range(5)] == ["All pages", "–", "1", "All pages", "–"]
     assert row(files, 4).data(NAME, LEVEL) == "error"
 
 
@@ -83,7 +83,8 @@ def test_page_range_editing(tmp_path):
     assert "outside" in item.text(STATUS)
     assert item.data(NAME, LEVEL) == "error"
     files._commit_range(item, "")
-    assert item.text(PAGES_COLUMN) == "5"
+    assert item.text(PAGES_COLUMN) == "All pages"
+    assert "5 pages" in item.toolTip(PAGES_COLUMN)
     assert files.sources()[0].pages == ""
 
 
