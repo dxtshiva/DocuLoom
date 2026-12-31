@@ -1,10 +1,11 @@
 """Read the text of a page picture with Tesseract, and English with RapidOCR too where Tesseract is doubtful."""
+import os
+import re
 import shutil
 import sys
 import tempfile
-import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from doculoom.engine.kinds import ConversionError
@@ -17,6 +18,14 @@ SECOND_BELOW = 90
 SECOND_KEEPS = 0.9
 SECOND_BOX_GROWTH = 0.8
 SECOND_LANGUAGE = "eng"
+READ_ORDER = {"hin+eng": "eng+hin"}
+DIGIT = re.compile("[0-9]")
+DEVANAGARI = re.compile("[\u0900-\u097f]")
+SHORT_CELL_INCHES = 0.25
+SMALLEST_MARK_INCHES = 0.04
+INK_SHADE = 0.7
+INK_SHARE = 0.0005
+CELL_SCORE = 0.5
 FORMULA_SCORE = 0.5
 FORMULA_CLASS = 9
 TEXT_SURE = 80
@@ -33,12 +42,40 @@ SCRIPT_LANGUAGES = {
 
 @dataclass
 class Line:
-    """One line of text, with its box in pixels from the top left."""
+    """One line of text, with its box in pixels from the top left.
+
+    words holds the (text, box) of each word, and numbers the numbers that two readings disagree on.
+    """
 
     text: str
     box: tuple
     confidence: float
     paragraph: int
+    words: list = field(default_factory=list)
+    numbers: list = field(default_factory=list)
+
+
+def _digits(text):
+    return "".join(DIGIT.findall(text))
+
+
+def _is_number(text):
+    return len(DIGIT.findall(text)) >= 2 and not DEVANAGARI.search(text)
+
+
+def _ink_box(image, dpi):
+    """Return the box around the ink of a table cell, or None when it holds only paper."""
+    import cv2
+    import numpy as np
+
+    if min(image.size) < SMALLEST_MARK_INCHES * dpi:
+        return None
+    grey = cv2.medianBlur(np.asarray(image.convert("L")), 5 if dpi >= 200 else 3)
+    dark = grey < np.median(grey) * INK_SHADE
+    if dark.sum() < dpi * dpi * INK_SHARE:
+        return None
+    xs, ys = np.flatnonzero(dark.any(0)), np.flatnonzero(dark.any(1))
+    return int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1
 
 
 def _data_folder():
@@ -170,6 +207,7 @@ class Reader:
     def _api(self, languages, mode):
         import tesserocr
 
+        languages = READ_ORDER.get(languages, languages)
         key = (languages, mode)
         if key not in self.apis:
             if not str(self.source).isascii():
@@ -211,22 +249,72 @@ class Reader:
         """Return the lines of a picture in reading order, and the boxes of the pictures inside it.
 
         A whole English page that Tesseract is doubtful about is also read by RapidOCR, whose text is used when it has
-        nearly as many characters or more.
+        nearly as many characters or more. On other pages RapidOCR reads the numbers again.
         """
         lines, pictures = self._first(image, languages, dpi, block)
         if block or languages != SECOND_LANGUAGE:
+            self._check_numbers(image, lines)
             return lines, pictures
         characters = sum(len(line.text) for line in lines)
         if characters and sum(line.confidence * len(line.text) for line in lines) / characters >= SECOND_BELOW:
+            self._check_numbers(image, lines)
             return lines, pictures
         found = self._second(image)
         if found and sum(len(text) for _, text, _ in found) >= SECOND_KEEPS * characters:
-            lines = follow(lines, found)
+            return follow(lines, found), pictures
+        self._check_numbers(image, lines)
         return lines, pictures
 
-    def _second(self, image):
-        """Return the (box, text, score) results of RapidOCR for a picture."""
+    def read_cell(self, image, languages, dpi):
+        """Return the lines of a table cell, none for an empty one. One line without Hindi is read by RapidOCR."""
+        box = _ink_box(image, dpi)
+        if not box:
+            return []
+        lines, _ = self.read(image, languages, dpi, block=True)
+        if len(lines) > 1 or DEVANAGARI.search("".join(line.text for line in lines)):
+            return lines
+        if not SMALLEST_MARK_INCHES * dpi <= box[3] - box[1] <= SHORT_CELL_INCHES * dpi:
+            return lines
+        text, score = self._read_strip(image, box)
+        if not text or score < CELL_SCORE:
+            return lines
+        numbers = [word for word in text.split() if DIGIT.search(word)] if any(line.numbers for line in lines) else []
+        return [Line(text, box, score * 100, 1, numbers=numbers)]
+
+    def _check_numbers(self, image, lines):
+        """Read each number of the lines again with RapidOCR, and use its reading where the digits differ."""
+        for line in lines:
+            place = 0
+            for word, box in line.words:
+                start = line.text.find(word, place)
+                if start < 0:
+                    continue
+                place = start + len(word)
+                if not _is_number(word):
+                    continue
+                again = self._read_strip(image, box)[0].replace(" ", "")
+                if _digits(again) == _digits(word):
+                    continue
+                if _is_number(again) or (again.isalnum() and DIGIT.search(again)):
+                    line.text = line.text[:start] + again + line.text[place:]
+                    place = start + len(again)
+                    word = again
+                line.numbers.append(word)
+
+    def _read_strip(self, image, box):
+        """Return RapidOCR's (text, score) for the line of text in a box of a picture."""
         import numpy as np
+
+        edge = 10
+        strip = image.crop((max(box[0] - edge, 0), max(box[1] - edge, 0), min(box[2] + edge, image.width),
+                            min(box[3] + edge, image.height)))
+        result = self._rapid()(np.asarray(strip.convert("RGB"))[..., ::-1].copy(), use_det=False, use_cls=False,
+                               use_rec=True)
+        texts = getattr(result, "txts", None)
+        return (texts[0].strip(), float(result.scores[0])) if texts else ("", 0.0)
+
+    def _rapid(self):
+        """Return the RapidOCR engine."""
         from rapidocr.main import RapidOCR
 
         if not self.second:
@@ -238,8 +326,14 @@ class Reader:
             self.second = RapidOCR(params={
                 "Det.model_path": str(detection), "Rec.model_path": str(recognition),
                 "Det.unclip_ratio": SECOND_BOX_GROWTH, "Global.use_cls": False, "Global.log_level": "error"})
+        return self.second
+
+    def _second(self, image):
+        """Return the (box, text, score) results of RapidOCR for a picture."""
+        import numpy as np
+
         pixels = np.asarray(image.convert("RGB"))[..., ::-1].copy()
-        result = self.second(pixels, use_det=True, use_cls=False, use_rec=True)
+        result = self._rapid()(pixels, use_det=True, use_cls=False, use_rec=True)
         if getattr(result, "boxes", None) is None:
             return []
         found = []
@@ -301,19 +395,28 @@ class Reader:
             raise ConversionError("Reading a page took too long")
         lines, pictures, paragraph = [], [], 0
         iterator = api.GetIterator()
-        level = tesserocr.RIL.TEXTLINE
+        level, word_level = tesserocr.RIL.TEXTLINE, tesserocr.RIL.WORD
         pictures_types = (tesserocr.PT.FLOWING_IMAGE, tesserocr.PT.HEADING_IMAGE, tesserocr.PT.PULLOUT_IMAGE)
-        for item in tesserocr.iterate_level(iterator, level) if iterator else ():
+        line = None
+        for item in tesserocr.iterate_level(iterator, word_level) if iterator else ():
             if item.BlockType() in pictures_types:
                 box = item.BoundingBox(tesserocr.RIL.BLOCK)
                 if box and box not in pictures:
                     pictures.append(box)
                 continue
-            paragraph += item.IsAtBeginningOf(tesserocr.RIL.PARA)
-            try:
-                text = item.GetUTF8Text(level).strip()
-            except RuntimeError:
-                continue
-            if text:
-                lines.append(Line(text, item.BoundingBox(level), item.Confidence(level), paragraph))
+            if item.IsAtBeginningOf(level):
+                paragraph += item.IsAtBeginningOf(tesserocr.RIL.PARA)
+                line = None
+                try:
+                    text = item.GetUTF8Text(level).strip()
+                except RuntimeError:
+                    continue
+                if text:
+                    line = Line(text, item.BoundingBox(level), item.Confidence(level), paragraph)
+                    lines.append(line)
+            if line:
+                try:
+                    line.words.append((item.GetUTF8Text(word_level).strip(), item.BoundingBox(word_level)))
+                except RuntimeError:
+                    continue
         return lines, pictures

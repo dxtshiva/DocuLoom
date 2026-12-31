@@ -1,4 +1,4 @@
-"""Regression tests for the findings of the second interface pass."""
+"""Tests of the interface."""
 import os
 import stat
 from pathlib import Path

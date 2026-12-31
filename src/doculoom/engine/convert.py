@@ -2,6 +2,7 @@
 import re
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -16,6 +17,8 @@ from doculoom.engine.office import convert_office
 from doculoom.engine.shaped import COMPLEX_SCRIPTS
 from doculoom.engine.pages import large_streams, open_pdf, parse_pages
 from doculoom.engine.protect import save_new
+from doculoom.engine.report import Report
+from doculoom.engine.report import text as report_text
 from doculoom.engine.word import pdf_to_docx
 
 MAX_PAGE_PIXELS = 250_000_000
@@ -183,8 +186,16 @@ def _word_document(source, stem, folder, opts, on_page, cancelled):
     """Make a .docx from a PDF and return (file, name) pairs and a note."""
     pdf, _ = _chosen_pages(source, folder, cancelled)
     out = folder / "layout.docx"
-    note = pdf_to_docx(flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force)
-    return [(out, f"{stem}.docx")], note
+    report = Report()
+    note = pdf_to_docx(flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force,
+                       report)
+    staged = [(out, f"{stem}.docx")]
+    if any(page.how != "text layer" for page in report.pages):
+        written = folder / "report.txt"
+        written.write_text(report_text(report, f"{stem}.pdf", datetime.now()), encoding="utf-8")
+        staged.append((written, f"{stem}_report.txt"))
+        note = "; ".join([note, "A result report was saved next to the Word file"])
+    return staged, note
 
 
 def _office(source, stem, target, folder, cancelled, notes):

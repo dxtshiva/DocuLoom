@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pdfplumber
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
@@ -14,6 +14,7 @@ from pdfminer.layout import LTChar, LTContainer, LTImage, LTTextBox, LTTextLine
 from PIL import Image, ImageFilter
 
 from doculoom.engine import ocr
+from doculoom.engine.report import PageReading, Report, doubtful
 from doculoom.engine.kinds import Cancelled, ConversionError
 from doculoom.engine.textlayer import SCAN_PICTURE, why_ocr
 
@@ -30,7 +31,6 @@ OCR_PIXELS = 40_000_000
 LOW_SCAN_DPI = 130
 ENLARGED_DPI = 200
 SHARPEN_PERCENT = 80
-LOW_CONFIDENCE = 70
 COMPLEX_FONT = "Nirmala UI"
 # The first code point of each 128-character block of Indian scripts, and its language.
 INDIC_LANGUAGES = {
@@ -46,6 +46,10 @@ class Block:
     kind: str
     box: tuple
     data: object
+    marks: frozenset = frozenset()
+    spans: tuple = ()
+    widths: tuple = ()
+    level: int | None = None
 
 
 def _style(char):
@@ -218,10 +222,12 @@ def _set_script(run):
 
 
 def _add_runs(paragraph, runs):
-    for text, (bold, italic, size) in runs:
+    for text, (bold, italic, size), *marked in runs:
         run = paragraph.add_run(text)
         run.bold, run.italic = bold or None, italic or None
         run.font.size = Pt(size)
+        if marked and marked[0]:
+            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
         _set_script(run)
 
 
@@ -250,9 +256,11 @@ def _add_list_item(document, block, numbers):
 
 
 def _add_text(document, block, body_size, page_width):
-    size = max(style[2] for _, style in block.data)
-    length = sum(len(text) for text, _ in block.data)
-    level = 1 if size >= body_size * 1.5 else 2 if size >= body_size * 1.2 else 0
+    size = max(run[1][2] for run in block.data)
+    length = sum(len(run[0]) for run in block.data)
+    level = block.level
+    if level is None:
+        level = 1 if size >= body_size * 1.5 else 2 if size >= body_size * 1.2 else 0
     paragraph = document.add_heading(level=level) if level and length < 200 else document.add_paragraph()
     _add_runs(paragraph, block.data)
     if paragraph.style.name.startswith("Heading"):
@@ -264,13 +272,31 @@ def _add_text(document, block, body_size, page_width):
     return paragraph
 
 
-def _add_table(document, rows):
+def _add_table(document, block, room):
+    """Add a table with its merged cells, and its column widths where they are known, at most room points wide."""
+    rows, marks = block.data, block.marks
     table = document.add_table(rows=len(rows), cols=max(len(row) for row in rows), style="Table Grid")
+    if block.widths:
+        table.autofit = False
+        scale = min(room / sum(block.widths), 1)
+        for column, width in zip(table.columns, block.widths):
+            column.width = Pt(width * scale)
+            for cell in column.cells:
+                cell.width = Pt(width * scale)
+    for r, c, down, across in block.spans:
+        if down * across > 1:
+            table.cell(r, c).merge(table.cell(r + down - 1, c + across - 1))
+    covered = {(r + i, c + j) for r, c, down, across in block.spans for i in range(down) for j in range(across)
+               if i or j}
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
+            if (r, c) in covered:
+                continue
             cell = table.cell(r, c)
             cell.text = UNUSABLE.sub("", value or "")
             for run in cell.paragraphs[0].runs:
+                if (r, c) in marks:
+                    run.font.highlight_color = WD_COLOR_INDEX.YELLOW
                 _set_script(run)
 
 
@@ -291,7 +317,7 @@ def _write(pages, out):
     for _, _, blocks in pages:
         for block in blocks:
             if block.kind == "text":
-                for text, style in block.data:
+                for text, style, *_ in block.data:
                     sizes[style[2]] += len(text)
     body_size = sizes.most_common(1)[0][0] if sizes else 11
     lefts = [block.box[0] for _, _, blocks in pages for block in blocks if block.kind == "text"]
@@ -324,11 +350,32 @@ def _write(pages, out):
                 paragraph = document.paragraphs[-1]
             else:
                 paragraph = document.add_paragraph() if new_page else None
-                _add_table(document, block.data)
+                _add_table(document, block, width - 2 * _margin(margin, width))
             if new_page:
                 paragraph.paragraph_format.page_break_before = True
                 new_page = False
     document.save(out)
+
+
+def _line_runs(lines, style):
+    """Return one run for each stretch of text that is alike in being doubtful or not."""
+    runs = []
+    for text, confidence, *numbers in lines:
+        text = UNUSABLE.sub("", text)
+        if runs and not runs[-1][0].endswith("-"):
+            text = " " + text
+        parts = []
+        for number in numbers[0] if numbers else ():
+            if number in text:
+                before, found, text = text.partition(number)
+                parts += [(before, False), (found, True)]
+        for part, marked in [*parts, (text, False)]:
+            marked = marked or doubtful(confidence)
+            if runs and runs[-1][2] == marked:
+                runs[-1][0] += part
+            elif part:
+                runs.append([part, style, marked])
+    return runs
 
 
 def _scan_blocks(items, width, height, points):
@@ -338,13 +385,16 @@ def _scan_blocks(items, width, height, points):
         left, top, right, bottom = item.box
         box = (left * points, height - bottom * points, right * points, height - top * points)
         size = min(max(round(item.size * 2) / 2, 6), 48)
-        runs = [[UNUSABLE.sub("", item.text), (False, False, size)]]
+        runs = _line_runs(item.lines, (False, False, size)) or [[UNUSABLE.sub("", item.text), (False, False, size)]]
         if item.kind == "table":
-            blocks.append(Block("table", box, item.rows))
+            marks = frozenset((r, c) for r, row in enumerate(item.cells) for c, sure in enumerate(row)
+                              if item.rows[r][c] and (doubtful(sure) or (r, c) in item.checks))
+            blocks.append(Block("table", box, item.rows, marks, tuple(item.spans),
+                                tuple(value * points for value in item.widths)))
         elif item.kind in ("picture", "formula"):
             blocks.append(Block("picture", box, item.data))
         elif item.kind == "text":
-            blocks.append(Block("text", box, runs))
+            blocks.append(Block("text", box, runs, level=item.level))
         else:
             blocks.append(Block("list", box, (item.kind, item.level, item.start, runs)))
     return blocks
@@ -368,7 +418,7 @@ def _page_picture(page, dpi):
 
 
 def _ocr_page(reader, page, languages):
-    """Return (width, height, blocks, mean confidence, whether it holds formulas) of a page read from its picture.
+    """Return (width, height, blocks, how the page was read) of a page read from its picture.
 
     Return None when no text is found on it.
     """
@@ -377,48 +427,67 @@ def _ocr_page(reader, page, languages):
     inches = page.width * page.height / 72 ** 2
     dpi = min(OCR_DPI, int((OCR_PIXELS / inches) ** 0.5))
     picture, dpi, enlarged = _page_picture(page, dpi)
-    image, items, _ = scan.read_page(reader, picture, dpi, languages, enlarged)
+    image, items, used, missed = scan.read_page(reader, picture, dpi, languages, enlarged)
     if not any(item.kind != "picture" and (item.text or any(map(any, item.rows))) for item in items):
         return None
     points = 72 / dpi
     width, height = image.width * points, image.height * points
-    sure = [item.confidence for item in items if item.text]
-    formulas = any(item.kind == "formula" for item in items)
-    return width, height, _scan_blocks(items, width, height, points), sum(sure) / len(sure) if sure else 100, formulas
+    lines, count, numbers = [], 0, []
+    for item in items:
+        for text, level, *checks in item.lines:
+            count += 1
+            lines.append((text, level, f"line {count}"))
+            numbers += [(number, f"line {count}") for number in (checks[0] if checks else ())]
+        numbers += [(number, f"table row {r + 1}, column {c + 1}")
+                    for (r, c), found in item.checks.items() for number in found]
+        lines += [(text, item.cells[r][c], f"table row {r + 1}, column {c + 1}")
+                  for r, row in enumerate(item.rows) for c, text in enumerate(row) if text]
+    reading = PageReading(how="recognised", languages=used, enlarged=enlarged,
+                          formulas=any(item.kind == "formula" for item in items), lines=lines,
+                          tables=sum(item.kind == "table" for item in items), missed_table=missed, numbers=numbers)
+    return width, height, _scan_blocks(items, width, height, points), reading
 
 
 def _numbers(pages):
     return ", ".join(map(str, pages))
 
 
-def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", force_ocr=False):
+def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", force_ocr=False, report=None):
     """Convert an unencrypted PDF and return a note about the result.
 
     languages holds Tesseract model codes joined with "+"; when empty they are chosen from each page's script.
+    A report given is filled with the settings and how each page was read.
     """
-    pages, recognised, unsure, failed, pictured = [], [], [], [], []
+    report = report or Report()
+    report.languages, report.forced = languages, force_ocr
+    pages, recognised, unsure, failed, pictured, missed = [], [], [], [], [], []
     reader = None
     try:
         with pdfplumber.open(src, laparams={"all_texts": True}) as pdf:
             for number, page in enumerate(pdf.pages, 1):
                 if cancelled():
                     raise Cancelled()
-                found = None
+                found, reading = None, PageReading(number)
                 if force_ocr or why_ocr(page):
                     reader = reader or ocr.Reader(ocr.model_folder())
                     try:
                         found = _ocr_page(reader, page, languages)
                     except ConversionError:
                         failed.append(number)
+                        reading.how = "failed"
                 if found:
-                    width, height, blocks, confidence, formulas = found
+                    width, height, blocks, reading = found
+                    reading.number = number
                     recognised.append(number)
-                    if formulas:
+                    if reading.formulas:
                         pictured.append(number)
-                    if confidence < LOW_CONFIDENCE:
+                    if reading.flagged():
                         unsure.append(number)
+                    if reading.missed_table:
+                        missed.append(number)
                 else:
                     width, height, blocks = page.width, page.height, _read_page(page)
+                report.pages.append(reading)
                 pages.append((width, height, blocks))
                 page.close()
                 if on_page:
@@ -437,8 +506,10 @@ def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", f
         notes.append(f"Text recognition read {len(recognised)} of {len(pages)} pages")
     if pictured:
         notes.append(f"Formulas kept as pictures on page {_numbers(pictured)}")
+    if missed:
+        notes.append(f"A table may not have been rebuilt on page {_numbers(missed)}")
     if unsure:
-        notes.append(f"Low confidence on page {_numbers(unsure)}")
+        notes.append(f"Check page {_numbers(unsure)}; doubtful text is highlighted in yellow")
     if failed:
         notes.append(f"Text recognition failed on page {_numbers(failed)}")
     return "; ".join(notes)

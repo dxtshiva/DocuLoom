@@ -1,12 +1,15 @@
 """Turn the picture of a page into paragraphs, list items, tables, and pictures."""
 import io
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from statistics import median
 
 import cv2
 import numpy as np
 from PIL import Image
+
+from doculoom.engine import grid
 
 SKEW_LIMIT = 5.0
 SKEW_STEP = 0.1
@@ -23,10 +26,13 @@ BULLET = re.compile(r"^\s*[•●○◦▪■‣·*\-–—]\s+(?=\S)")
 NUMBER = re.compile(r"^\s*([0-9]{1,3})[.)]\s+(?=\S)")
 MARKER = re.compile(r"^\s*([०-९]{1,3}|[a-zA-Z])[.)]\s+(?=\S)")
 NEST_POINTS = 14
-CELL_INSET = 4
 SIZE_PER_HEIGHT = 1.0
 SAME_SIZE = 1.5
 HEADING_SIZE = 1.2
+LARGE_HEADING_SIZE = 1.5
+HEADING_SURE = 80
+HEADING_SPREAD = 1.1
+HEADING_LETTERS = 3
 OUTLINE_SIDE = 800
 OUTLINE_SHARE = (0.4, 0.97)
 OUTLINE_CONTRAST = 30
@@ -37,17 +43,28 @@ WINDOW_OFFSET = 10
 
 @dataclass
 class Item:
-    """One part of a page: "text", "bullet", "number", "table", "picture", or "formula", with its box in pixels."""
+    """One part of a page: "text", "bullet", "number", "table", "picture", or "formula", with its box in pixels.
+
+    spread is the width of a letter in pixels. lines holds the (text, confidence, numbers to check) of each line. For a
+    table, rows, cells, and checks hold the text, confidence, and numbers to check of each cell, and spans the (row,
+    column, rows covered, columns covered).
+    """
 
     kind: str
     box: tuple
     text: str = ""
     size: float = 0.0
+    spread: float = 0.0
     level: int = 0
     start: int = 1
     confidence: float = 100.0
     rows: list = field(default_factory=list)
     data: bytes = b""
+    lines: list = field(default_factory=list)
+    cells: list = field(default_factory=list)
+    checks: dict = field(default_factory=dict)
+    spans: list = field(default_factory=list)
+    widths: list = field(default_factory=list)
 
 
 def _ink(grey):
@@ -183,37 +200,6 @@ def black_and_white(grey):
     return cv2.adaptiveThreshold(grey, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, WINDOW, WINDOW_OFFSET)
 
 
-def _positions(mask, axis, least):
-    """Return the middle of each run of rows or columns whose line pixels cover at least this many points."""
-    found = np.flatnonzero((mask > 0).sum(axis=axis) >= least)
-    if not found.size:
-        return []
-    groups = np.split(found, np.flatnonzero(np.diff(found) > 3) + 1)
-    return [int(group.mean()) for group in groups]
-
-
-def ruled_tables(grey):
-    """Return (box, column edges, row edges) for each table drawn with lines."""
-    height, width = grey.shape
-    ink = _ink(grey)
-    across = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (width // 30, 1)))
-    down = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, height // 60)))
-    grid = cv2.dilate(across | down, np.ones((3, 3), np.uint8))
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(grid)
-    tables = []
-    for index in range(1, count):
-        x, y, w, h, _ = stats[index]
-        if w < width * 0.2 or h < height * 0.02:
-            continue
-        own = labels[y:y + h, x:x + w] == index
-        rows = _positions(across[y:y + h, x:x + w] * own, 1, w * 0.5)
-        columns = _positions(down[y:y + h, x:x + w] * own, 0, h * 0.5)
-        if len(rows) > 2 and len(columns) > 2:
-            tables.append(((int(x), int(y), int(x + w), int(y + h)),
-                           [int(x) + c for c in columns], [int(y) + r for r in rows]))
-    return sorted(tables, key=lambda table: table[0][1])
-
-
 def _list_parts(text):
     """Return ("bullet" or "number", the text without its marker, its number) for a list line, else None."""
     match = BULLET.match(text)
@@ -232,6 +218,12 @@ def _join(lines):
     return text
 
 
+def _spread(line):
+    """Return the width of a line in pixels for each of its characters, not counting marks joined to a letter."""
+    count = sum(not unicodedata.category(character).startswith(("M", "C")) for character in line.text)
+    return (line.box[2] - line.box[0]) / max(count, 1)
+
+
 def _paragraph_items(lines, points):
     """Return one item per paragraph, splitting off each list line."""
     groups = []
@@ -247,28 +239,39 @@ def _paragraph_items(lines, points):
         box = (min(line.box[0] for line in group), min(line.box[1] for line in group),
                max(line.box[2] for line in group), max(line.box[3] for line in group))
         size = median(line.box[3] - line.box[1] for line in group) * points * SIZE_PER_HEIGHT
+        spread = median(_spread(line) for line in group)
         confidence = sum(line.confidence for line in group) / len(group)
         parts = _list_parts(group[0].text)
         if parts:
             kind, first, start = parts
-            text = _join([first, *(line.text for line in group[1:])])
-            items.append(Item(kind, box, text, size, start=start, confidence=confidence))
+            texts = [first, *(line.text for line in group[1:])]
+            items.append(Item(kind, box, _join(texts), size, spread, start=start, confidence=confidence,
+                              lines=[(text, line.confidence, line.numbers) for text, line in zip(texts, group)]))
         else:
-            items.append(Item("text", box, _join([line.text for line in group]), size, confidence=confidence))
+            items.append(Item("text", box, _join([line.text for line in group]), size, spread, confidence=confidence,
+                              lines=[(line.text, line.confidence, line.numbers) for line in group]))
     return items
 
 
-def _settle_sizes(items):
-    """Give body paragraphs one text size and mark the larger short ones as headings."""
+def _settle_sizes(items, cell_sizes=()):
+    """Give body paragraphs one text size and mark the short ones with larger letters as headings.
+
+    cell_sizes holds the (size, letter width, characters) of the text lines in tables.
+    """
     words = [item for item in items if item.kind in ("text", "bullet", "number")]
     if not words:
         return
-    body = median(size for item in words for size in [item.size] * max(len(item.text) // 20, 1))
+    sizes = [(item.size, item.spread, len(item.text)) for item in words] + list(cell_sizes)
+    body, spread = (median(size[part] for size in sizes for _ in range(max(size[2] // 20, 1))) for part in (0, 1))
     lists = [item for item in words if item.kind != "text"]
     left = min((item.box[0] for item in lists), default=0)
     for item in words:
-        heading = item.kind == "text" and item.size >= body * HEADING_SIZE and len(item.text) < 120
-        if not heading and item.size >= body - SAME_SIZE:
+        heading = (item.kind == "text" and item.size >= body * HEADING_SIZE and len(item.text) < 120
+                   and item.spread >= spread * HEADING_SPREAD and item.confidence >= HEADING_SURE
+                   and sum(map(str.isalpha, item.text)) >= HEADING_LETTERS)
+        if heading:
+            item.level = 1 if item.size >= body * LARGE_HEADING_SIZE else 2
+        elif item.size >= body - SAME_SIZE:
             item.size = body
     for item in lists:
         item.level = 1 if item.box[0] - left > NEST_POINTS * 4 else 0
@@ -307,34 +310,42 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
     """
     points = 72 / dpi
     formulas = [box for box in reader.formulas(image, languages, dpi)
-                if not any(_crosses(box, table) for table, _, _ in tables)]
-    remaining = readable.copy()
-    for box in [*(table for table, _, _ in tables), *formulas]:
-        remaining.paste("white", box)
+                if not any(_crosses(box, table.box) for table in tables)]
+    rest = np.array(readable)
+    paper = np.median(rest[::8, ::8], axis=(0, 1))
+    for box in [*(table.box for table in tables), *formulas]:
+        rest[box[1]:box[3], box[0]:box[2]] = paper
+    remaining = Image.fromarray(rest)
     lines, pictures = reader.read(remaining, languages, dpi)
-    if few_dots and languages == "hin+eng" and _english_share(lines) < LITTLE_ENGLISH:
-        languages = "hin"
-        lines, pictures = reader.read(remaining, languages, dpi)
     items = _paragraph_items(lines, points)
-    _settle_sizes(items)
-    text_lines = list(lines)
+    text_lines, tabled = list(lines), []
 
-    for box, columns, rows in tables:
-        cells = []
-        for top, bottom in zip(rows, rows[1:]):
-            cells.append([])
-            for left, right in zip(columns, columns[1:]):
-                area = (left + CELL_INSET, top + CELL_INSET, right - CELL_INSET, bottom - CELL_INSET)
-                found = []
-                if area[2] > area[0] and area[3] > area[1]:
-                    found, _ = reader.read(readable.crop(area), languages, dpi, block=True)
-                    text_lines += found
-                cells[-1].append(_join([line.text for line in found]))
-        _place(items, Item("table", box, rows=cells))
+    for table in tables:
+        size = len(table.rows) - 1, len(table.columns) - 1
+        cells, sureness = [[""] * size[1] for _ in range(size[0])], [[100.0] * size[1] for _ in range(size[0])]
+        checks = {}
+        for (r, c, _, _), picture in zip(table.cells, grid.cell_pictures(np.asarray(readable), table)):
+            found = reader.read_cell(Image.fromarray(picture), languages, dpi)
+            text_lines += found
+            numbers = [number for line in found for number in line.numbers]
+            if numbers:
+                checks[r, c] = numbers
+            cells[r][c] = _join([line.text for line in found])
+            sureness[r][c] = min((line.confidence for line in found), default=100.0)
+        widths = [right - left for left, right in zip(table.columns, table.columns[1:])]
+        tabled.append(Item("table", table.box, rows=cells, cells=sureness, checks=checks, spans=table.cells,
+                           widths=widths))
+    if few_dots and languages == "hin+eng" and _english_share(text_lines) < LITTLE_ENGLISH:
+        return _read_parts(reader, image, readable, tables, dpi, "hin", few_dots)
+    _settle_sizes(items, [((line.box[3] - line.box[1]) * points * SIZE_PER_HEIGHT, _spread(line), len(line.text))
+                          for line in text_lines[len(lines):]])
+    for table in tabled:
+        _place(items, table)
     for box in formulas:
         _place(items, Item("formula", box, data=_png(image.crop(box))))
     for box in pictures:
-        if min(box[2] - box[0], box[3] - box[1]) * points > 20:
+        if (min(box[2] - box[0], box[3] - box[1]) * points > 20
+                and not any(_crosses(box, table.box) for table in tables)):
             _place(items, Item("picture", box, data=_png(image.crop(box))))
     confidence = (sum(line.confidence * len(line.text) for line in text_lines)
                   / max(sum(len(line.text) for line in text_lines), 1))
@@ -342,7 +353,7 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
 
 
 def read_page(reader, image, dpi, languages="", few_dots=False):
-    """Return the upright page picture, its items in reading order, and the model codes used.
+    """Return the upright page picture, its items in reading order, the model codes used, and if a table may be missing.
 
     With no languages given, a page read as English with low confidence is read again as Hindi and English, and the
     reading with the higher confidence is kept.
@@ -356,14 +367,14 @@ def read_page(reader, image, dpi, languages="", few_dots=False):
     image = unbend(level(image))
     chosen = languages or reader.languages_for(script)
     grey = np.asarray(image.convert("L"))
-    if flat:
-        grey = black_and_white(grey)
-    readable = Image.fromarray(grey) if flat else image
+    readable = Image.fromarray(black_and_white(grey)) if flat else image
 
-    tables = ruled_tables(grey)
+    tables, missed, straighten_lines = grid.straight_tables(grey)
+    if straighten_lines:
+        image, readable = (Image.fromarray(straighten_lines(np.asarray(picture))) for picture in (image, readable))
     items, used, confidence = _read_parts(reader, image, readable, tables, dpi, chosen, few_dots)
     if not languages and used == "eng" and confidence < POOR_ENGLISH:
         second = _read_parts(reader, image, readable, tables, dpi, reader.languages_for(""), few_dots)
         if second[2] > confidence:
             items, used, confidence = second
-    return image, items, used
+    return image, items, used, missed

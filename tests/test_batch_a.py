@@ -1,4 +1,4 @@
-"""Regression tests for the data safety, privacy, and interface findings of the break-it pass."""
+"""Tests of data safety, privacy, and the interface."""
 import ctypes
 import socket
 import subprocess
@@ -50,7 +50,7 @@ def nested_form_pdf(path, depth=20000):
     writer.write(path)
 
 
-# 1 and A-low-1: names typed in the save dialog
+# Names typed in the save dialog
 
 
 def test_save_name_without_pdf_keeps_the_typed_name_and_asks_before_replacing(tmp_path, monkeypatch):
@@ -86,7 +86,7 @@ def test_merging_into_one_of_the_inputs_names_it(tmp_path, monkeypatch):
     assert page.output_path(str(tmp_path / "c.pdf")) == tmp_path / "c.pdf"
 
 
-# 2: failed and cancelled jobs clean up
+# Failed and cancelled jobs clean up
 
 
 def run_to_end(dialog):
@@ -158,7 +158,7 @@ def test_finished_progress_dialog_is_deleted(tmp_path):
     assert destroyed
 
 
-# 3: vanished or locked files
+# Vanished or locked files
 
 
 def test_missing_file_is_not_left_checking(tmp_path):
@@ -210,7 +210,7 @@ def test_file_deleted_while_the_password_is_asked(tmp_path, monkeypatch):
     assert row(files, 0).text(STATUS) == "File not found"
 
 
-# 4: repair cancel and Ghostscript scratch folder
+# Repair cancel and Ghostscript scratch folder
 
 
 def test_cancelled_repair_deletes_the_partial_copy(tmp_path, monkeypatch):
@@ -258,7 +258,7 @@ def test_killed_ghostscript_leaves_no_scratch_folder(tmp_path, monkeypatch):
     assert seen and not seen[0].exists()
 
 
-# 13: no network from Office files
+# No network from Office files
 
 
 def listener():
@@ -369,7 +369,7 @@ def test_converting_linked_office_files_makes_no_network_request(tmp_path, name,
         server.close()
 
 
-# 15: closing with checks queued
+# Closing with checks queued
 
 
 def test_closing_with_queued_checks_ends_quickly(tmp_path):
@@ -394,7 +394,7 @@ def test_main_window_close_stops_the_checks(tmp_path, monkeypatch):
     assert sorted(stopped) == ["compress", "convert", "merge", "pages"]
 
 
-# 16: Up and Down at the edges
+# Up and Down at the edges
 
 
 def names(files):
@@ -440,7 +440,7 @@ def test_a_gap_selection_moves_only_the_rows_that_can(tmp_path):
     assert [row(files, i).isSelected() for i in range(5)] == [True, False, True, False, False]
 
 
-# 17: invalid page ranges are not ready
+# Invalid page ranges are not ready
 
 
 def test_invalid_range_is_not_counted_ready_and_the_note_refreshes(tmp_path):
@@ -472,7 +472,7 @@ def test_merge_names_the_file_with_a_bad_range(tmp_path):
     assert len(PdfReader(tmp_path / "out.pdf").pages) == 3
 
 
-# 18 and 19: merging with files that cannot be copied
+# Merging with files that cannot be copied
 
 
 def test_one_uncopyable_file_is_skipped_and_the_rest_merged(tmp_path):
@@ -511,7 +511,7 @@ def test_failure_dialog_shows_each_reason(tmp_path):
     assert "note.zip" in dialog.details.toPlainText()
 
 
-# 20: cancel during LibreOffice
+# Cancel during LibreOffice
 
 
 def test_cancel_stops_libreoffice_quickly(tmp_path, monkeypatch):
@@ -537,7 +537,7 @@ def test_cancel_after_office_finishes_discards_the_result(tmp_path, monkeypatch)
         office.convert_office(tmp_path / "a.docx", tmp_path, "pdf", lambda: True)
 
 
-# 21: saving
+# Saving
 
 
 def test_six_jobs_writing_one_name_each_keep_their_own_file(tmp_path):
@@ -587,7 +587,7 @@ def test_failed_save_leaves_no_reserved_name(tmp_path):
     assert not list(tmp_path.glob("*.part"))
 
 
-# 29: error text
+# Error text
 
 
 def test_error_texts(tmp_path):
@@ -626,7 +626,7 @@ def test_read_only_output_folder_message_in_compress(tmp_path, monkeypatch):
     assert real  # the real helper is untouched
 
 
-# 30: repair and password dialogs
+# Repair and password dialogs
 
 
 def test_repair_offer_can_be_reopened_from_the_row(tmp_path):
@@ -691,7 +691,7 @@ def test_whitespace_only_output_password_is_refused():
     assert page.protect.problem() == "Enter a password for the output."
 
 
-# 31: hover
+# Hover
 
 
 def test_removing_or_clearing_the_hovered_row_closes_the_popup(tmp_path):
@@ -751,7 +751,7 @@ def test_rows_carry_full_name_tooltips(tmp_path):
     assert row(files, 0).toolTip(STATUS) == row(files, 0).text(STATUS)
 
 
-# A-low-3: many rows
+# Many rows
 
 
 def test_a_thousand_results_refresh_quickly(tmp_path):
@@ -774,7 +774,7 @@ def _write(tmp_path, number):
     return path
 
 
-# A-low-4: texts
+# Texts
 
 
 def test_sizes_and_time_limits_read_correctly():
@@ -811,7 +811,7 @@ def test_nothing_saved_is_not_called_complete(tmp_path):
     assert summary.title == "Nothing was converted"
 
 
-# A-low-6: names Ghostscript would read as devices
+# Names Ghostscript would read as devices
 
 
 def test_file_named_like_a_ghostscript_device_is_checked_through_a_copy(tmp_path):
@@ -822,7 +822,7 @@ def test_file_named_like_a_ghostscript_device_is_checked_through_a_copy(tmp_path
     assert (tmp_path / "p.png").exists()
 
 
-# A-low-8: preview cache follows the file
+# Preview cache follows the file
 
 
 def test_preview_cache_key_changes_when_the_file_is_replaced(tmp_path):

@@ -1,4 +1,4 @@
-"""Regression tests for the input and conversion findings of the break-it pass."""
+"""Tests of input files and conversion."""
 import importlib
 import locale
 import os
@@ -28,7 +28,7 @@ SAMPLE = "Привет мир"
 merge_module = importlib.import_module("doculoom.engine.merge")
 
 
-# 9: text encodings
+# Text encodings
 
 
 @pytest.mark.parametrize("name, data, expected, guessed", [
@@ -64,7 +64,7 @@ def test_plain_text_is_not_called_a_guess(tmp_path):
     assert workers.check_file(tmp_path / "t.txt").message == "Converted on merge"
 
 
-# 14: large text files
+# Large text files
 
 
 def test_text_file_over_the_limit_is_refused_with_a_message(tmp_path, monkeypatch):
@@ -77,7 +77,7 @@ def test_text_file_over_the_limit_is_refused_with_a_message(tmp_path, monkeypatc
     assert result.skipped and result.skipped[0][0] == "big.txt" and "too large" in result.skipped[0][1]
 
 
-# 11: files that are not what their extension says
+# Files that are not what their extension says
 
 
 @pytest.fixture
@@ -137,7 +137,7 @@ def test_real_looking_files_pass_the_check(tmp_path):
     assert office.check(tmp_path / "caps.docx") is None
 
 
-# 23: corrupt Office files
+# Corrupt Office files
 
 
 def test_damaged_file_message_is_not_the_missing_software_message(tmp_path, monkeypatch):
@@ -180,7 +180,7 @@ def test_garbage_inside_a_valid_package_reports_damage_with_the_real_programs(tm
         pytest.skip("Office accepted the file")
 
 
-# 10: Excel to CSV
+# Excel to CSV
 
 
 def excel_book(path, hidden=True):
@@ -231,7 +231,7 @@ def test_excel_csv_through_office_writes_dates_and_booleans_plainly(tmp_path):
     assert rows[1].split(",")[0] in ("1.2345678901234568e+18", "1234567890123456768")
 
 
-# 12: multi-page TIFF
+# Multi-page TIFF
 
 
 def peak_megabytes(script):
@@ -284,7 +284,7 @@ def test_cancel_stops_a_long_tiff(tmp_path):
         images.image_to_pdf(tmp_path / "scan.tif", tmp_path / "o.pdf", engine.Options(), lambda: True)
 
 
-# 22: what a merge keeps
+# What a merge keeps
 
 
 def rich_pdf(path):
@@ -339,7 +339,7 @@ def test_merge_with_a_page_range_keeps_the_right_labels_and_destinations(tmp_pat
     assert merged.get_destination_page_number(merged.named_destinations["f0-chap2"]) == 0
 
 
-# 32: out of memory
+# Out of memory
 
 
 def test_out_of_memory_is_named_in_merge_and_convert(tmp_path, monkeypatch):
@@ -365,7 +365,7 @@ def test_convert_worker_reports_out_of_memory(tmp_path, monkeypatch):
     assert outcome.items[0][4] == "Not enough memory for this file"
 
 
-# 34: hostile PDFs
+# Hostile PDFs
 
 
 def test_page_too_large_to_draw_is_refused_quickly(tmp_path):
@@ -409,7 +409,7 @@ def test_a_read_through_that_times_out_is_not_called_ready(tmp_path, monkeypatch
     assert (result.level, result.message, result.usable) == ("warn", "Could not be checked", True)
 
 
-# 35: complex scripts in text from PDF
+# Complex scripts in text from PDF
 
 
 def test_pdf_to_text_keeps_hindi_arabic_and_hebrew_from_an_excel_pdf(tmp_path):
@@ -435,9 +435,6 @@ def test_pdf_to_text_of_plain_text_still_uses_ghostscript(tmp_path):
     words_pdf(tmp_path / "a.pdf")
     paths, _ = convert(tmp_path / "a.pdf", tmp_path, "txt")
     assert "Sales grew" in paths[0].read_text(encoding="utf-8")
-
-
-# C-low items
 
 
 @pytest.mark.parametrize("spec", ["+2", "1_0", "２", "٣", "1,,2", "1,", "--"])

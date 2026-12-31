@@ -1,4 +1,4 @@
-"""Regression tests for the findings of the second pass on inputs and security."""
+"""Tests of input files and security."""
 import subprocess
 import sys
 import zipfile

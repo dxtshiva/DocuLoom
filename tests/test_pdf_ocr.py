@@ -2,7 +2,7 @@ import pytest
 from docx import Document
 from PIL import Image, ImageDraw, ImageFont
 
-from doculoom.engine import ocr, scan, textlayer
+from doculoom.engine import grid, ocr, scan, textlayer
 from doculoom.engine.kinds import ConversionError
 from doculoom.engine.word import pdf_to_docx
 
@@ -74,8 +74,8 @@ def test_skew_of_a_turned_page_is_found():
 def test_ruled_table_is_found_with_its_cells():
     import numpy as np
 
-    (box, columns, rows), = scan.ruled_tables(np.asarray(page_picture(table=True).convert("L")))
-    assert len(columns) == 4 and len(rows) == 4
+    (table,), missed = grid.ruled_tables(np.asarray(page_picture(table=True).convert("L")))
+    assert len(table.columns) == 4 and len(table.rows) == 4 and len(table.cells) == 9 and not missed
 
 
 @needs_models
@@ -325,7 +325,7 @@ def test_a_hindi_scan_of_few_dots_with_little_english_is_read_again_as_hindi_alo
             read.append(languages)
             return [ocr.Line(words, (10, 10, 500, 50), 90, 1)], []
 
-    _, items, used = scan.read_page(Reader(), Image.new("RGB", (600, 400), "white"), 200, chosen, few_dots)
+    _, items, used, _ = scan.read_page(Reader(), Image.new("RGB", (600, 400), "white"), 200, chosen, few_dots)
     assert read == expected and used == expected[-1] and items[0].text == words
 
 
@@ -346,6 +346,9 @@ class ScoredReader:
         self.read_with.append(languages)
         return [ocr.Line(languages, (10, 10, 100, 30), self.scores[languages], 1)], []
 
+    def read_cell(self, image, languages, dpi):
+        return self.read(image, languages, dpi, block=True)[0]
+
 
 @pytest.mark.parametrize("script, given, scores, expected, used", [
     ("Latin", "", {"eng": 30, "hin+eng": 90}, ["eng", "hin+eng"], "hin+eng"),
@@ -356,7 +359,7 @@ class ScoredReader:
 ])
 def test_a_poor_automatic_reading_as_english_is_read_again_with_hindi(script, given, scores, expected, used):
     reader = ScoredReader(script, scores)
-    _, items, languages = scan.read_page(reader, Image.new("RGB", (600, 400), "white"), 200, given)
+    _, items, languages, _ = scan.read_page(reader, Image.new("RGB", (600, 400), "white"), 200, given)
     assert reader.read_with == expected and languages == used and items[0].text == used
 
 
@@ -371,7 +374,7 @@ def test_the_table_cells_of_a_page_without_other_text_decide_the_second_reading(
         draw.line((100, y, 900, y), fill="black", width=3)
     for x in (100, 500, 900):
         draw.line((x, 200, x, 400), fill="black", width=3)
-    _, items, languages = scan.read_page(reader, page, 200)
+    _, items, languages, _ = scan.read_page(reader, page, 200)
     assert languages == "hin+eng" and items[0].rows == [["hin+eng"] * 2] * 2
 
 

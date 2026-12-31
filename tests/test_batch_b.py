@@ -1,4 +1,4 @@
-"""Regression tests for the compression findings of the break-it pass."""
+"""Tests of compression."""
 import io
 import subprocess
 import sys
@@ -78,7 +78,7 @@ def picture_sizes(path):
     return sizes
 
 
-# 5: the font pass
+# The font pass
 
 
 ARIAL = Path(r"C:\Windows\Fonts\arial.ttf")
@@ -152,7 +152,7 @@ def test_font_pass_leaves_tagged_and_viewer_setting_files_alone(tmp_path, monkey
     assert source.read_bytes() == before
 
 
-# 6: pictures that are long or wide
+# Pictures that are long or wide
 
 
 @pytest.mark.parametrize("dpi", LEVELS)
@@ -183,7 +183,7 @@ def test_ordinary_photo_still_shrinks_to_a_page():
     assert compress.fit_scale((800, 600), 150) == 1.0
 
 
-# 7: pictures used where the scan cannot follow
+# Pictures used where the scan cannot follow
 
 
 def big_jpeg(writer):
@@ -266,7 +266,7 @@ def test_picture_drawn_only_on_the_page_still_shrinks(tmp_path):
     assert drawn_size(shrink(written(writer, tmp_path), tmp_path, dpi=100, quality=60))[0] < 300
 
 
-# 8: forms that draw themselves
+# Forms that draw themselves
 
 
 def test_form_that_draws_itself_many_times_finishes_at_once(tmp_path):
@@ -331,7 +331,7 @@ def test_cancel_during_the_scan_reacts_within_a_second(tmp_path, monkeypatch):
     assert time.monotonic() - started < 3
 
 
-# 24: pictures whose dictionary is wrong
+# Pictures whose dictionary is wrong
 
 
 def broken_cases(writer):
@@ -370,7 +370,7 @@ def test_one_malformed_picture_does_not_fail_the_file(tmp_path, case):
     assert int(images["/Im0"]["/Width"]) < 300
 
 
-# 25: large streams
+# Large streams
 
 
 def test_a_file_with_an_80_mb_stream_is_still_compressed(tmp_path):
@@ -423,7 +423,7 @@ def test_compress_page_shows_the_notes(tmp_path, monkeypatch):
     assert "left as they are" in dialog.details.toPlainText()
 
 
-# 26: JPEG with no colour transform
+# JPEG with no colour transform
 
 
 def test_jpeg_that_says_no_colour_transform_is_left_alone(tmp_path):
@@ -436,7 +436,7 @@ def test_jpeg_that_says_no_colour_transform_is_left_alone(tmp_path):
     assert first_image(out)._data == data
 
 
-# 27: TIFF and PNG kinds
+# TIFF and PNG kinds
 
 
 def test_mixed_colour_multi_page_tiff_is_compressed_frame_by_frame(tmp_path):
@@ -463,7 +463,7 @@ def test_animated_png_is_left_alone(tmp_path):
     assert not list(tmp_path.glob("*_compressed*"))
 
 
-# 28: images made into PDF
+# Images made into PDF
 
 
 def one_bit_tiff(path):
@@ -508,7 +508,7 @@ def test_protected_image_to_pdf_is_saved_even_when_larger(tmp_path):
     assert PdfReader(result.destination).is_encrypted
 
 
-# 33: Office files and TIFF memory
+# Office files and TIFF memory
 
 
 def docx_with(path, entries, comment=b""):
@@ -536,9 +536,6 @@ def test_entry_over_the_size_limit_is_refused_with_a_message(tmp_path, monkeypat
     docx_with(tmp_path / "a.docx", {"word/media/big.bin": b"\0" * 5000})
     with pytest.raises(engine.ConversionError, match="too large to compress"):
         ooxml.rewrite(tmp_path / "a.docx", tmp_path / "b.docx", 150, 65)
-
-
-# B-low items
 
 
 def test_zip_comment_upper_case_media_and_exif_are_kept(tmp_path):
@@ -636,9 +633,6 @@ def test_tiff_with_many_frames_loads_with_bounded_memory(tmp_path):
     )
     peak = int(subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout)
     assert peak < 450
-
-
-# Second pass findings
 
 
 def shared_dictionary_pdf(tmp_path, user):

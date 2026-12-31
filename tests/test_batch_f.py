@@ -1,4 +1,4 @@
-"""Tests for the answers given after the second pass: Office cancel, picture rules, text layer."""
+"""Tests of cancelling Office, the picture rules, and the text layer."""
 import threading
 import time
 import types
