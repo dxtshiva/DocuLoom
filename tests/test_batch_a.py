@@ -247,13 +247,13 @@ def test_ghostscript_gets_its_own_temp_folder_and_removes_it(tmp_path, monkeypat
 
 
 def test_killed_ghostscript_leaves_no_scratch_folder(tmp_path, monkeypatch):
-    make_pdf(tmp_path / "a.pdf", 30)
+    make_pdf(tmp_path / "a.pdf", 1)
     seen = []
     real = subprocess.Popen
     monkeypatch.setattr(ghostscript.subprocess, "Popen",
                         lambda command, **kwargs: (seen.append(Path(kwargs["env"]["TEMP"])), real(command, **kwargs))[1])
     with pytest.raises(engine.Cancelled):
-        ghostscript.run(["-sDEVICE=pdfwrite", f"-sOutputFile={tmp_path / 'o.pdf'}"], tmp_path / "a.pdf",
+        ghostscript.run(["-sDEVICE=nullpage", "-c", "{} loop", "-f"], tmp_path / "a.pdf",
                         cancelled=lambda: True)
     assert seen and not seen[0].exists()
 
