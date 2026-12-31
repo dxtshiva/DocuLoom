@@ -325,6 +325,14 @@ def _owners(ink, places):
     return np.where((around > 0) & ((homes > 0) | ~ink), np.where(homes > 0, homes, around), places).astype(int)
 
 
+def bare_lines(grey, table):
+    """Return the ink in the box of a table, and a mask of its lines without the strokes that cross them."""
+    ink = cv2.adaptiveThreshold(grey, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, WINDOW, INK_SHADE)
+    columns = [column - table.box[0] for column in table.columns]
+    lines = table.lines & ~_crossing(ink, table.lines, columns, HALF_LINE + LINE_REACH)
+    return ink, lines | _rough_edges((ink > 0) & ~lines, table.lines)
+
+
 def cell_pictures(picture, table):
     """Return the picture of each cell of a table, without the lines.
 
@@ -333,10 +341,8 @@ def cell_pictures(picture, table):
     left, top, right, bottom = table.box
     part = picture[top:bottom, left:right].copy()
     grey = cv2.cvtColor(part, cv2.COLOR_RGB2GRAY) if part.ndim == 3 else part
-    ink = cv2.adaptiveThreshold(grey, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, WINDOW, INK_SHADE)
+    ink, lines = bare_lines(grey, table)
     columns = [column - left for column in table.columns]
-    lines = table.lines & ~_crossing(ink, table.lines, columns, HALF_LINE + LINE_REACH)
-    lines |= _rough_edges((ink > 0) & ~lines, table.lines)
     part[lines] = 255
     places = np.zeros(ink.shape, int)
     spots = [np.s_[table.rows[r] - top:table.rows[r + down] - top, columns[c]:columns[c + across]]

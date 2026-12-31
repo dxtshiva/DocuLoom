@@ -227,6 +227,8 @@ def test_a_real_word_file_is_converted_once_for_counting_and_merging(tmp_path, m
     add_and_wait(page, [tmp_path / "w.docx", tmp_path / "a.pdf"])
     page.files._item_clicked(row(page.files, 0), PAGES_COLUMN)
     wait_until(lambda: page.files.pending() == 0, timeout=120000)
+    if "Needs Microsoft Office or LibreOffice" in row(page.files, 0).text(STATUS):
+        pytest.skip("no Office converter")
     assert "2 pages" in row(page.files, 0).toolTip(PAGES_COLUMN)
     page.files.tree.closePersistentEditor(row(page.files, 0))
     page.files._commit_range(row(page.files, 0), "2")

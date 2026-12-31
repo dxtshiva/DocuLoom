@@ -444,7 +444,8 @@ def _ocr_page(reader, page, languages):
                   for r, row in enumerate(item.rows) for c, text in enumerate(row) if text]
     reading = PageReading(how="recognised", languages=used, enlarged=enlarged,
                           formulas=any(item.kind == "formula" for item in items), lines=lines,
-                          tables=sum(item.kind == "table" for item in items), missed_table=missed, numbers=numbers)
+                          tables=sum(item.kind == "table" for item in items), missed_table=missed, numbers=numbers,
+                          drawing_left_out=any(item.drawing_left_out for item in items))
     return width, height, _scan_blocks(items, width, height, points), reading
 
 
@@ -460,7 +461,7 @@ def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", f
     """
     report = report or Report()
     report.languages, report.forced = languages, force_ocr
-    pages, recognised, unsure, failed, pictured, missed = [], [], [], [], [], []
+    pages, recognised, unsure, failed, pictured, missed, left_out = [], [], [], [], [], [], []
     reader = None
     try:
         with pdfplumber.open(src, laparams={"all_texts": True}) as pdf:
@@ -485,6 +486,8 @@ def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", f
                         unsure.append(number)
                     if reading.missed_table:
                         missed.append(number)
+                    if reading.drawing_left_out:
+                        left_out.append(number)
                 else:
                     width, height, blocks = page.width, page.height, _read_page(page)
                 report.pages.append(reading)
@@ -508,6 +511,8 @@ def pdf_to_docx(src, out, on_page=None, cancelled=lambda: False, languages="", f
         notes.append(f"Formulas kept as pictures on page {_numbers(pictured)}")
     if missed:
         notes.append(f"A table may not have been rebuilt on page {_numbers(missed)}")
+    if left_out:
+        notes.append(f"A drawing in a table was left out on page {_numbers(left_out)}")
     if unsure:
         notes.append(f"Check page {_numbers(unsure)}; doubtful text is highlighted in yellow")
     if failed:

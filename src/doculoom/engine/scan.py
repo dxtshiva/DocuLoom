@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from doculoom.engine import grid
+from doculoom.engine import drawings, grid
 
 SKEW_LIMIT = 5.0
 SKEW_STEP = 0.1
@@ -21,6 +21,8 @@ BEND_BANDS = 5
 BEND_REACH = 9
 BEND_SMALLEST = 2
 LITTLE_ENGLISH = 0.2
+CHART_TEXT = 60
+RIM_PICTURE = 0.12
 POOR_ENGLISH = 65
 BULLET = re.compile(r"^\s*[•●○◦▪■‣·*\-–—]\s+(?=\S)")
 NUMBER = re.compile(r"^\s*([0-9]{1,3})[.)]\s+(?=\S)")
@@ -47,7 +49,7 @@ class Item:
 
     spread is the width of a letter in pixels. lines holds the (text, confidence, numbers to check) of each line. For a
     table, rows, cells, and checks hold the text, confidence, and numbers to check of each cell, and spans the (row,
-    column, rows covered, columns covered).
+    column, rows covered, columns covered). drawing_left_out tells that a table holds a drawing that is not kept.
     """
 
     kind: str
@@ -65,6 +67,7 @@ class Item:
     checks: dict = field(default_factory=dict)
     spans: list = field(default_factory=list)
     widths: list = field(default_factory=list)
+    drawing_left_out: bool = False
 
 
 def _ink(grey):
@@ -302,6 +305,23 @@ def _english_share(lines):
     return sum(letter.isascii() for letter in letters) / max(len(letters), 1)
 
 
+def _is_rim(box, size):
+    """Return whether a box is a narrow strip along the edge of the page."""
+    at_edge = min(box[:2]) <= 5 or box[2] >= size[0] - 5 or box[3] >= size[1] - 5
+    return at_edge and min(box[2] - box[0], box[3] - box[1]) < max(size) * RIM_PICTURE
+
+
+def _is_chart(grey, table, item):
+    """Return whether a table without any clearly read text has a cell that is mostly filled with ink."""
+    if any(sure >= CHART_TEXT and sum(map(str.isalnum, text)) > 1
+           for texts, sureness in zip(item.rows, item.cells) for text, sure in zip(texts, sureness)):
+        return False
+    left, top, right, bottom = table.box
+    paper = np.median(grey[top:bottom, left:right])
+    return any((grey[table.rows[r]:table.rows[r + down], table.columns[c]:table.columns[c + across]] < paper * 0.85).mean() > 0.5
+               for r, c, down, across in table.cells)
+
+
 def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
     """Return the items of a levelled page, the model codes used, and the confidence of its text out of 100.
 
@@ -339,14 +359,18 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
         return _read_parts(reader, image, readable, tables, dpi, "hin", few_dots)
     _settle_sizes(items, [((line.box[3] - line.box[1]) * points * SIZE_PER_HEIGHT, _spread(line), len(line.text))
                           for line in text_lines[len(lines):]])
-    for table in tabled:
-        _place(items, table)
+    grey = np.asarray(image.convert("L"))
+    kept = [(table, item) for table, item in zip(tables, tabled) if not _is_chart(grey, table, item)]
+    drawn, left_out = drawings.find(grey, lines, [table for table, _ in kept], dpi, formulas)
+    for table, item in kept:
+        item.drawing_left_out = any(table is other for other in left_out)
+        _place(items, item)
     for box in formulas:
         _place(items, Item("formula", box, data=_png(image.crop(box))))
-    for box in pictures:
-        if (min(box[2] - box[0], box[3] - box[1]) * points > 20
-                and not any(_crosses(box, table.box) for table in tables)):
-            _place(items, Item("picture", box, data=_png(image.crop(box))))
+    pictures = [box for box in pictures if min(box[2] - box[0], box[3] - box[1]) * points > 20
+                and not _is_rim(box, image.size) and not any(_crosses(box, other) for other in [*drawn, *(table.box for table, _ in kept)])]
+    for box in [*drawn, *pictures]:
+        _place(items, Item("picture", tuple(box), data=_png(image.crop(box))))
     confidence = (sum(line.confidence * len(line.text) for line in text_lines)
                   / max(sum(len(line.text) for line in text_lines), 1))
     return items, languages, confidence

@@ -175,6 +175,8 @@ def test_garbage_inside_a_valid_package_reports_damage_with_the_real_programs(tm
     try:
         office.convert_office(tmp_path / "bad.docx", tmp_path, "pdf")
     except engine.ConversionError as exc:
+        if "Needs Microsoft Office or LibreOffice" in str(exc):
+            pytest.skip("no Office converter")
         assert str(exc) == "The file is damaged or cannot be opened"
     else:
         pytest.skip("Office accepted the file")

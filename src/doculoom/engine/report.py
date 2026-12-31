@@ -25,6 +25,7 @@ class PageReading:
     lines: list = field(default_factory=list)
     tables: int = 0
     missed_table: bool = False
+    drawing_left_out: bool = False
     numbers: list = field(default_factory=list)
 
     def share_below(self, limit):
@@ -93,6 +94,9 @@ def text(report, name, when):
     missed = [page for page in recognised if page.missed_table]
     if missed:
         lines.append(f"  A table may not have been rebuilt on page {_numbers(missed)}")
+    left_out = [page for page in recognised if page.drawing_left_out]
+    if left_out:
+        lines.append(f"  A drawing in a table was left out on page {_numbers(left_out)}")
     if pictured:
         lines.append(f"  Formulas kept as pictures on page {_numbers(pictured)}")
     lines += ["", "Pages read by text recognition", "  Page  Models        Doubtful text  Check"]

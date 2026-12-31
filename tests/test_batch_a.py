@@ -359,7 +359,7 @@ def test_converting_linked_office_files_makes_no_network_request(tmp_path, name,
         try:
             saved = office.convert_office(tmp_path / name, work, target)
         except engine.ConversionError as exc:
-            if "Needs Microsoft Office or LibreOffice" in str(exc) and "not installed" in str(exc):
+            if "Needs Microsoft Office or LibreOffice" in str(exc):
                 pytest.skip("no Office converter")
             raise
         assert saved and all(path.exists() for path, _ in saved)
