@@ -38,6 +38,64 @@ def test_cancel_stops_word_at_once(monkeypatch, tmp_path):
     assert killed == [4242] and time.monotonic() - started < 5
 
 
+class Word2007:
+    """Word as Office 2007 has it: no SaveAs2, and PDF files only with an added part."""
+
+    Version = "12.0"
+    Options = types.SimpleNamespace()
+
+    def __init__(self, makes_pdf=True, opens=True):
+        self.makes_pdf, self.opens = makes_pdf, opens
+        self.Documents = self
+
+    def Open(self, *args, **kwargs):
+        if not self.opens:
+            raise RuntimeError("The file is damaged")
+        return types.SimpleNamespace(SaveAs=self.save, ExportAsFixedFormat=self.export, Close=lambda *args: None)
+
+    def save(self, out, kind):
+        Path(out).write_bytes(b"saved")
+
+    def export(self, out, kind):
+        if not self.makes_pdf:
+            raise RuntimeError("Saving as PDF is not installed")
+        Path(out).write_bytes(b"%PDF-1.4")
+
+    def Quit(self):
+        pass
+
+
+def convert_with(monkeypatch, tmp_path, app, target):
+    monkeypatch.setattr(office, "_pids", lambda image: set())
+    monkeypatch.setattr(office, "_find_soffice", lambda: None)
+    monkeypatch.setattr(win32com.client, "DispatchEx", lambda name: app)
+    (tmp_path / "w").mkdir()
+    return office.convert_office(make_docx(tmp_path / "a.docx"), tmp_path / "w", target)
+
+
+@pytest.mark.parametrize("target", ["pdf", "docx", "doc", "rtf"])
+def test_word_2007_saves_every_format(monkeypatch, tmp_path, target):
+    ((saved, _),) = convert_with(monkeypatch, tmp_path, Word2007(), target)
+    assert saved.exists()
+
+
+def test_office_2007_that_cannot_make_pdfs_is_not_reported_as_a_damaged_file(monkeypatch, tmp_path):
+    with pytest.raises(engine.ConversionError, match="Office 2007 needs Service Pack 2"):
+        convert_with(monkeypatch, tmp_path, Word2007(makes_pdf=False), "pdf")
+
+
+def test_a_file_that_office_2007_cannot_open_is_reported_as_damaged(monkeypatch, tmp_path):
+    with pytest.raises(engine.ConversionError, match="damaged"):
+        convert_with(monkeypatch, tmp_path, Word2007(opens=False), "pdf")
+
+
+def test_libreoffice_makes_the_pdf_that_office_2007_cannot(monkeypatch, tmp_path):
+    made = tmp_path / "made.pdf"
+    made.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(office, "_office_libreoffice", lambda *args: [(made, None)])
+    assert convert_with(monkeypatch, tmp_path, Word2007(makes_pdf=False), "pdf") == [(made, None)]
+
+
 # Hindi, Arabic and Hebrew in text files
 
 

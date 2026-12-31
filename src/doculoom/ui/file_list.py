@@ -56,6 +56,7 @@ class RowDelegate(QStyledItemDelegate):
     def createEditor(self, parent, option, index):
         if self.tree.keys[index.column()] != "pages":
             return None
+        self.tree._set_hover(None)
         editor = QLineEdit(parent)
         editor.setPlaceholderText("All pages")
         editor.setToolTip("For example 1-3,5,8-. A missing first page means page 1 and a missing last page means "
@@ -139,6 +140,9 @@ class _Tree(QTreeWidget):
         header.setSectionsMovable(False)
 
     def _set_hover(self, item):
+        """Set the row under the mouse; there is none while a page range is typed."""
+        if self.state() == QAbstractItemView.State.EditingState:
+            item = None
         if item is not self.hover_item:
             self.hover_item = item
             self.viewport().update()

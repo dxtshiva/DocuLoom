@@ -235,3 +235,24 @@ def test_a_real_word_file_is_converted_once_for_counting_and_merging(tmp_path, m
     out = tmp_path / "out.pdf"
     run_dialog(page.merge_dialog(out, None))
     assert len(PdfReader(out).pages) == 2 and calls == [1]
+
+
+@pytest.mark.parametrize("spec", ["1,3,", "1,,3", ","])
+def test_an_unfinished_range_is_named_as_such(spec):
+    with pytest.raises(ValueError, match="incomplete"):
+        engine.parse_pages(spec, 16)
+
+
+def test_no_preview_appears_while_a_page_range_is_typed(tmp_path):
+    make_pdf(tmp_path / "a.pdf", 16)
+    page = MergePage()
+    add_and_wait(page, [tmp_path / "a.pdf"])
+    files, item = page.files, row(page.files, 0)
+    files.tree._set_hover(item)
+    files._show_preview()
+    wait_until(lambda: files.popup.isVisible())
+    files.tree.editItem(item, PAGES_COLUMN)
+    assert not files.popup.isVisible()
+    files._show_preview()
+    files._preview_ready(str(tmp_path / "a.pdf"), files.popup.grab().toImage())
+    assert not files.popup.isVisible()

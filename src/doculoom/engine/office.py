@@ -59,6 +59,14 @@ SAFE_FOLDER_ROOTS = ("PUBLIC", "ProgramData")
 class NoOffice(Exception):
     """Microsoft Office, or LibreOffice, is not installed."""
 
+    needs = "Needs Microsoft Office or LibreOffice"
+
+
+class NoPdfPart(NoOffice):
+    """The installed Microsoft Office is the 2007 version and cannot save PDF files."""
+
+    needs = "Office 2007 needs Service Pack 2, or Microsoft's Save as PDF add-in, to make PDFs"
+
 
 def _kind(path):
     ext = Path(path).suffix.lower()
@@ -359,7 +367,7 @@ def _office_com(src, workdir, target, notes=None, cancelled=lambda: False):
             if target == "pdf":
                 document.ExportAsFixedFormat(str(out), 17)
             else:
-                document.SaveAs2(str(out), SAVE_FORMATS[target])
+                document.SaveAs(str(out), SAVE_FORMATS[target])
         elif kind == "excel":
             app.Visible = False
             app.DisplayAlerts = False
@@ -378,6 +386,8 @@ def _office_com(src, workdir, target, notes=None, cancelled=lambda: False):
             raise Cancelled() from None
         if timed_out.is_set():
             raise ConversionError(f"Timed out after {OFFICE_TIMEOUT} seconds") from None
+        if document is not None and target == "pdf" and str(getattr(app, "Version", "")).startswith("12."):
+            raise NoPdfPart() from None
         raise
     finally:
         stop_watching.set()
@@ -516,8 +526,8 @@ def convert_office(src, workdir, target, cancelled=lambda: False, notes=None):
             return saved
     except (ConversionError, Cancelled):
         raise
-    except NoOffice:
-        office_there = False
+    except NoOffice as exc:
+        office_there, needs = False, exc.needs
     except Exception:
         pass
     for path in workdir.glob(f"*.{target}"):
@@ -533,7 +543,7 @@ def convert_office(src, workdir, target, cancelled=lambda: False, notes=None):
     except Exception:
         pass
     if not office_there and not libre_there:
-        raise ConversionError("Needs Microsoft Office or LibreOffice")
+        raise ConversionError(needs)
     raise ConversionError("The file is damaged or cannot be opened")
 
 

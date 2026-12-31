@@ -40,6 +40,8 @@ def parse_pages(spec, total):
     if not spec.strip():
         return list(range(total))
     pages = []
+    if not all(map(str.strip, spec.split(","))):
+        raise ValueError(f"Page range '{spec.strip()}' is incomplete")
     for part in spec.split(","):
         part = part.strip()
         if part.lower() in ("odd", "even"):
@@ -50,8 +52,6 @@ def parse_pages(spec, total):
             continue
         lo, sep, hi = part.partition("-")
         try:
-            if not part:
-                raise ValueError
             first = _number(lo, total) if lo.strip() else 1
             last = (_number(hi, total) if hi.strip() else total) if sep else first
         except ValueError:

@@ -441,7 +441,7 @@ def test_pdf_to_text_of_plain_text_still_uses_ghostscript(tmp_path):
 
 @pytest.mark.parametrize("spec", ["+2", "1_0", "２", "٣", "1,,2", "1,", "--"])
 def test_page_ranges_with_odd_digits_or_signs_are_refused(spec):
-    with pytest.raises(ValueError, match="Invalid page range"):
+    with pytest.raises(ValueError, match="Invalid page range|incomplete"):
         engine.parse_pages(spec, 10)
 
 
