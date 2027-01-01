@@ -1,4 +1,6 @@
 """Questions asked before or after processing files."""
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
@@ -9,6 +11,8 @@ from doculoom import engine, palette
 
 
 PASSWORD_BYTES = 127
+SAFE_LENGTH = 12
+LISTED_NAMES = 15
 
 
 def format_size(size):
@@ -23,6 +27,51 @@ def password_hint(text):
     if len(text.encode()) > PASSWORD_BYTES:
         return f"Only the first {PASSWORD_BYTES} bytes of a password are used."
     return ""
+
+
+def weak_password_hint(text, file_names):
+    """Return why a password is easy to guess, or a note about its length, or an empty string."""
+    if not text:
+        return ""
+    if text.casefold() in {Path(name).stem.casefold() for name in file_names}:
+        return "The file name is easy to guess."
+    if text.isdigit():
+        return "Only digits: easy to guess."
+    if len(text) < SAFE_LENGTH:
+        return f"Passwords under {SAFE_LENGTH} characters are easier to guess."
+    return password_hint(text)
+
+
+def named(files):
+    """Return (name, reason) pairs as lines, with a count in place of the last ones of a long list."""
+    lines = [f"{name}: {reason}" for name, reason in files[:LISTED_NAMES]]
+    more = len(files) - LISTED_NAMES
+    return "\n".join(lines + ([f"and {more} more"] if more > 0 else []))
+
+
+def _confirm(parent, title, text, action):
+    """Show a warning and return whether the action was chosen over Cancel."""
+    box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    proceed = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+    box.setDefaultButton(box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole))
+    box.exec()
+    return box.clickedButton() is proceed
+
+
+def confirm_replace_originals(parent, count, locked):
+    """Warn that originals are replaced and return whether to go on. locked is how many of them get a password."""
+    text = f"{count} original file(s) will be replaced. This cannot be undone."
+    if locked:
+        text += ("\n\nNo unlocked copy is kept. A forgotten password cannot be recovered, "
+                 "and the content of the file is then lost.")
+    return _confirm(parent, "Replace the originals?", text, "Replace")
+
+
+def confirm_password_list(parent):
+    """Warn that a saved password list is readable by anyone and return whether to save it."""
+    return _confirm(parent, "Save the password list?",
+                    "The list is a plain text file. Anyone who opens it can read every password in it.", "Save list")
 
 
 def ask_replace(parent, path, reason):
@@ -251,6 +300,22 @@ def confirm_flatten(parent, names):
     box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
     box.exec()
     return box.clickedButton() is proceed
+
+
+def ask_continue(parent, files):
+    """Ask whether to go on with stopped conversions. Return True to go on, False to start over, None to cancel.
+
+    files holds the (name, pages already read) of each.
+    """
+    listed = "\n".join(f"{name}: {pages} page{'s' if pages != 1 else ''} already read" for name, pages in files)
+    box = QMessageBox(QMessageBox.Icon.Question, "Continue?", f"A conversion was stopped before it was finished.\n{listed}", parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    go_on = box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+    again = box.addButton("Start over", QMessageBox.ButtonRole.DestructiveRole)
+    box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(go_on)
+    box.exec()
+    return True if box.clickedButton() is go_on else False if box.clickedButton() is again else None
 
 
 def ask_keep(parent, name, size, target, discard_label="Discard"):

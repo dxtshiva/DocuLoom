@@ -4,21 +4,25 @@ import pytest
 from PIL import Image
 from PySide6.QtWidgets import QDialog, QLineEdit
 from pypdf import PdfReader, PdfWriter
+from pypdf.constants import UserAccessPermissions as Rights
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NullObject, NumberObject
 
 from doculoom import engine
 from doculoom.engine import compress
 from doculoom.ui import prompts, workers
 from doculoom.ui.compress_page import CompressPage
+from doculoom.ui.convert_page import ConvertPage
 from doculoom.ui.file_list import ASKED, NAME, FileList
 from doculoom.ui.merge_page import MergePage
+from doculoom.ui.pages_page import PagesPage
+from doculoom.ui.protect_page import ProtectPage
 from test_compress import cut, photo, scan_pdf
 from test_gui import add_and_wait, make_pdf, row, run_dialog, wait_until
 
 
-def lock(path, source, password, algorithm="AES-256"):
+def lock(path, source, password, algorithm="AES-256", blocked=0):
     writer = PdfWriter(clone_from=source)
-    writer.encrypt(password, owner_password="owner", algorithm=algorithm)
+    writer.encrypt(password, owner_password="owner", algorithm=algorithm, permissions_flag=Rights.all() & ~blocked)
     writer.write(path)
     return path
 
@@ -42,6 +46,22 @@ def test_restricted_file_is_marked(tmp_path):
     make_pdf(tmp_path / "plain.pdf", 1)
     source = lock(tmp_path / "a.pdf", tmp_path / "plain.pdf", "")
     assert engine.pdf_features(source) == {"restricted"}
+
+
+@pytest.mark.parametrize("algorithm", ["AES-256", "AES-128", "RC4-128"])
+@pytest.mark.parametrize("password", ["secret", "owner"])
+@pytest.mark.parametrize("blocked", [Rights.PRINT, Rights.EXTRACT, Rights.MODIFY, Rights.FILL_FORM_FIELDS])
+def test_limited_file_is_marked_when_opened_with_a_password(tmp_path, algorithm, password, blocked):
+    make_pdf(tmp_path / "plain.pdf", 1)
+    source = lock(tmp_path / "a.pdf", tmp_path / "plain.pdf", "secret", algorithm, blocked)
+    assert engine.pdf_features(source, password) == {"restricted"}
+
+
+@pytest.mark.parametrize("password", ["secret", "owner"])
+def test_locked_file_without_limits_is_not_marked(tmp_path, password):
+    make_pdf(tmp_path / "plain.pdf", 1)
+    source = lock(tmp_path / "a.pdf", tmp_path / "plain.pdf", "secret")
+    assert engine.pdf_features(source, password) == set()
 
 
 def test_merge_unlocks_files_with_different_passwords(tmp_path):
@@ -222,6 +242,29 @@ def test_restricted_file_is_listed_and_confirmed(tmp_path):
     wait_until(lambda: files.pending() == 0)
     assert row(files, 0).text(files.column("status")) == "Restricted"
     assert files.risks() == ([], ["a.pdf"])
+
+
+@pytest.mark.parametrize("page_type", [MergePage, CompressPage, PagesPage, ConvertPage, ProtectPage])
+@pytest.mark.parametrize("blocked, warned", [(Rights.PRINT, ["a.pdf"]), (0, [])])
+def test_every_tool_warns_about_the_limits_of_an_unlocked_file(tmp_path, monkeypatch, page_type, blocked, warned):
+    make_pdf(tmp_path / "plain.pdf", 1)
+    source = lock(tmp_path / "a.pdf", tmp_path / "plain.pdf", "secret", blocked=blocked)
+    page = page_type()
+    if page_type is PagesPage:
+        page.operation.setCurrentIndex(page.operation.findData("rotate"))
+    if page_type is ConvertPage:
+        page.format.setCurrentIndex(page.format.findData("docx"))
+    files = page.files
+    files.ask_passwords = lambda parent, entries: ["secret"]
+    files.add_files([str(source)])
+    wait_until(lambda: files.pending() == 0 and files.sources())
+    if page_type is ProtectPage:
+        files.give_passwords(files.password_rows(), lambda: "New-Pass 1")
+    asked = []
+    monkeypatch.setattr(prompts, "warn", lambda parent, title, text: pytest.fail(text))
+    monkeypatch.setattr(prompts, "confirm_risks", lambda parent, signed, restricted: asked.append(restricted) or False)
+    page.confirm()
+    assert asked == [warned]
 
 
 def test_repair_of_a_protected_file_asks_for_the_password(tmp_path):

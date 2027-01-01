@@ -391,7 +391,7 @@ def test_main_window_close_stops_the_checks(tmp_path, monkeypatch):
     stopped = []
     monkeypatch.setattr(FileList, "shutdown", lambda self: stopped.append(self.mode))
     window.close()
-    assert sorted(stopped) == ["compress", "convert", "merge", "pages"]
+    assert sorted(stopped) == ["compress", "convert", "merge", "pages", "protect"]
 
 
 # Up and Down at the edges

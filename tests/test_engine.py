@@ -182,7 +182,7 @@ def test_result_counts_pages_and_reports_progress(tmp_path):
     assert result.pages == 3
     assert result.skipped == []
     stages = [event[0] for event in events]
-    assert stages[0] == "convert" and stages[-1] == "write"
+    assert stages[:2] == ["read", "convert"] and stages[-1] == "write"
     copies = [event for event in events if event[0] == "copy"]
     assert [event[1] for event in copies] == [1, 2, 3]
     assert all(event[2] == 3 for event in copies)

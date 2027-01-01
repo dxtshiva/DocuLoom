@@ -4,11 +4,14 @@ from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QListWidget, QMainWindow, QStackedWidget, QWidget
 
 from doculoom import __version__
+from doculoom.engine import unfinished
 from doculoom.ui import theme
 from doculoom.ui.compress_page import CompressPage
 from doculoom.ui.convert_page import ConvertPage
+from doculoom.ui.file_list import SHUTDOWN_WAIT_MS
 from doculoom.ui.merge_page import MergePage
 from doculoom.ui.pages_page import PagesPage
+from doculoom.ui.protect_page import ProtectPage
 
 SCHEMES = {"System": Qt.ColorScheme.Unknown, "Light": Qt.ColorScheme.Light, "Dark": Qt.ColorScheme.Dark}
 
@@ -17,23 +20,24 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"DocuLoom {__version__}")
-        self.resize(1080, 680)
+        self.resize(1180, 680)
         self.settings = QSettings("DocuLoom", "DocuLoom")
+        unfinished.sweep()
 
         rail = QListWidget()
         rail.setObjectName("rail")
         rail.setFixedWidth(104)
-        rail.addItems(["Merge", "Compress", "Convert", "Pages"])
+        rail.addItems(["Merge", "Compress", "Convert", "Pages", "Protect"])
         rail.setCurrentRow(0)
         self.merge_page = MergePage()
         self.compress_page = CompressPage()
         self.convert_page = ConvertPage()
         self.pages_page = PagesPage()
+        self.protect_page = ProtectPage()
+        self.tools = (self.merge_page, self.compress_page, self.convert_page, self.pages_page, self.protect_page)
         stack = QStackedWidget()
-        stack.addWidget(self.merge_page)
-        stack.addWidget(self.compress_page)
-        stack.addWidget(self.convert_page)
-        stack.addWidget(self.pages_page)
+        for page in self.tools:
+            stack.addWidget(page)
         rail.currentRowChanged.connect(stack.setCurrentIndex)
 
         central = QWidget()
@@ -57,8 +61,10 @@ class MainWindow(QMainWindow):
         self.set_theme(saved if saved in SCHEMES else "System")
 
     def closeEvent(self, event):
-        for page in (self.merge_page, self.compress_page, self.convert_page, self.pages_page):
+        for page in self.tools:
             page.files.shutdown()
+        self.convert_page.counter.cancel_all()
+        self.convert_page.counter.wait(SHUTDOWN_WAIT_MS)
         super().closeEvent(event)
 
     def set_theme(self, name):
@@ -70,5 +76,5 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         app.setStyleSheet("")
         app.setStyleSheet(theme.STYLESHEET)
-        for page in (self.merge_page, self.compress_page, self.convert_page, self.pages_page):
+        for page in self.tools:
             page.files.tree.viewport().update()

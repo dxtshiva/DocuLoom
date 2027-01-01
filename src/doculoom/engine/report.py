@@ -13,8 +13,8 @@ SNIPPET = 70
 class PageReading:
     """How one page was read.
 
-    lines holds the (text, confidence out of 100, place) of each line or table cell read, and numbers the (number,
-    place) of those that two readings disagree on.
+    lines holds the (text, confidence out of 100, place) of each line or table cell read, numbers the (number, place)
+    of those that two readings disagree on, and covered the places of the table cells under a drawing.
     """
 
     number: int = 0
@@ -25,7 +25,7 @@ class PageReading:
     lines: list = field(default_factory=list)
     tables: int = 0
     missed_table: bool = False
-    drawing_left_out: bool = False
+    covered: list = field(default_factory=list)
     numbers: list = field(default_factory=list)
 
     def share_below(self, limit):
@@ -50,7 +50,10 @@ class Report:
 
     languages: str = ""
     forced: bool = False
+    listed: str = ""
     pages: list = field(default_factory=list)
+    header: list = field(default_factory=list)
+    footer: list = field(default_factory=list)
 
 
 def doubtful(confidence):
@@ -83,7 +86,8 @@ def text(report, name, when):
     lines = [
         "DocuLoom conversion report", "", f"File: {name}", f"Converted: {when:%Y-%m-%d %H:%M}", "",
         "Settings", f"  Text recognition language: {language}",
-        f"  Recognition on every page: {'yes' if report.forced else 'no'}", "",
+        f"  Recognition on every page: {'yes' if report.forced else 'no'}",
+        *([f"  Pages always read from their picture: {report.listed}"] if report.listed else []), "",
         "Result", f"  Pages: {len(report.pages)}", f"  Read by text recognition: {len(recognised)}",
         f"  Copied from the text layer: {copied}",
     ]
@@ -94,14 +98,17 @@ def text(report, name, when):
     missed = [page for page in recognised if page.missed_table]
     if missed:
         lines.append(f"  A table may not have been rebuilt on page {_numbers(missed)}")
-    left_out = [page for page in recognised if page.drawing_left_out]
-    if left_out:
-        lines.append(f"  A drawing in a table was left out on page {_numbers(left_out)}")
+    for place, repeated in (("header", report.header), ("footer", report.footer)):
+        lines += [f"  Moved to the {place}: {_snippet(line.text())}" + (" (# is the page number)" if line.start is not None else "")
+                  for line in repeated]
     if pictured:
         lines.append(f"  Formulas kept as pictures on page {_numbers(pictured)}")
     lines += ["", "Pages read by text recognition", "  Page  Models        Doubtful text  Check"]
     for page in recognised:
         lines.append(f"  {page.number:<5} {page.languages:<13} {page.doubtful_share():<14.0%} {'check' if page.flagged() else ''}")
+    if any(page.covered for page in recognised):
+        lines += ["", "Table cells under a stamp or signature (kept as pictures in the cell; check their text)"]
+        lines += [f"  Page {page.number}, {place}" for page in recognised for place in page.covered]
     if any(page.numbers for page in recognised):
         lines += ["", "Numbers to check (read twice with different results; highlighted in yellow in the Word file)"]
         for page in recognised:

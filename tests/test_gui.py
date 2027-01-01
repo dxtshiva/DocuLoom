@@ -5,7 +5,7 @@ from PySide6.QtCore import QEventLoop, QTimer
 from pypdf import PdfReader, PdfWriter
 
 from doculoom import engine
-from doculoom.ui import file_list
+from doculoom.ui import file_list, resources
 from doculoom.ui.file_list import LEVEL, NAME, PAGES_COLUMN, STATUS, FileList
 from doculoom.ui.main_window import MergePage
 from doculoom.ui.progress_dialog import RESULT_PAGE
@@ -159,6 +159,10 @@ def test_progress_dialog_reports_failure(tmp_path):
     run_dialog(dialog)
     assert dialog.title.text() == "Merge failed"
     assert not dialog.open_button.isVisibleTo(dialog)
+
+
+def test_every_icon_is_bundled():
+    assert [key for key in resources.ICON_FILES if resources.file_icon(key).isNull()] == []
 
 
 def test_status_colours_exist_for_every_level():

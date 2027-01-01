@@ -14,6 +14,8 @@ from doculoom import engine
 
 PROGRESS_PAGE, RESULT_PAGE = 0, 1
 DIALOG_WIDTH = 480
+DIALOG_WIDTH_WITH_ACTIONS = 620
+BAR_STEPS = 1000
 
 
 @dataclass
@@ -23,6 +25,7 @@ class Summary:
     details: list = field(default_factory=list)
     open_path: Path | None = None
     reveal: Path | None = None
+    actions: list = field(default_factory=list)
 
 
 def _label(text="", name=None, wrap=False):
@@ -43,7 +46,10 @@ def reveal_in_explorer(path):
 
 
 class ProgressDialog(QDialog):
-    """Runs a worker on a thread and shows the summary that summarize(outcome, dialog) returns."""
+    """Runs a worker on a thread and shows the summary that summarize(outcome, dialog) returns.
+
+    Each action of a summary is a (label, callback) pair shown as a button; callback(dialog, button) runs on a click.
+    """
 
     def __init__(self, parent, worker, summarize, title):
         super().__init__(parent)
@@ -51,7 +57,8 @@ class ProgressDialog(QDialog):
         self.summary = None
         self.failure_details = []
         self.running = False
-        self._files = None
+        self._job = "Compressing"
+        self._attempt = self._attempts = 0
         self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumWidth(DIALOG_WIDTH)
@@ -88,7 +95,7 @@ class ProgressDialog(QDialog):
         )
         self.folder_button.clicked.connect(lambda: reveal_in_explorer(self.summary.reveal))
         self.close_button.clicked.connect(self.accept)
-        actions = QHBoxLayout()
+        self.actions = actions = QHBoxLayout()
         actions.addStretch()
         for button in (self.open_button, self.folder_button, self.close_button):
             actions.addWidget(button)
@@ -140,31 +147,45 @@ class ProgressDialog(QDialog):
         self.thread.quit()
         self.thread.wait()
 
-    def _set_bar(self, done, total):
-        self.bar.setRange(0, max(total, 1))
+    def _set_bar(self, stage, done, total):
+        """Show how much of a stage is done, within its part of the bar when the worker has spans."""
+        total = max(total, 1)
+        if self.worker.spans:
+            start, end = self.worker.spans[stage]
+            share = done / total
+            if self._attempt:
+                share = (self._attempt - 1 + share) / self._attempts
+            done, total = round(BAR_STEPS * (start + share * (end - start))), BAR_STEPS
+        self.bar.setRange(0, total)
         self.bar.setValue(done)
+
+    def _show_job(self):
+        self.stage.setText(f"{self._job}, attempt {self._attempt}" if self._attempt else self._job)
 
     def _on_progress(self, stage, done, total, label):
         self.detail.setText(label)
-        if stage == "convert":
-            self.stage.setText("Converting files")
-            self._set_bar(done, total)
+        if stage in ("read", "convert"):
+            self.stage.setText("Reading files" if stage == "read" else "Converting files")
+            self._set_bar(stage, done, total)
             self.counter.setText(f"File {min(done + 1, total)} of {total}" if done < total else "Preparing pages")
         elif stage == "file":
-            self._files = (done + 1, total)
-            self.stage.setText(f"{self.worker.verb} file {done + 1} of {total}")
+            self._job, self._attempt = f"{self.worker.verb} file {done + 1} of {total}", 0
+            self._show_job()
             self.bar.setRange(0, 0)
             self.counter.setText("Working")
+        elif stage == "attempt":
+            self._attempt, self._attempts = done, total
+            self._show_job()
         elif stage in ("copy", "compress"):
             if stage == "copy":
                 self.stage.setText("Merging pages")
-            elif not self._files:
-                self.stage.setText("Compressing")
-            self._set_bar(done, total)
-            self.counter.setText(f"{done * 100 // max(total, 1)}% – page {done} of {total}")
+            else:
+                self._show_job()
+            self._set_bar(stage, done, total)
+            self.counter.setText(f"{self.bar.value() * 100 // self.bar.maximum()}% – page {done} of {total}")
         else:
             self.stage.setText("Saving")
-            self.bar.setRange(0, 0)
+            self._set_bar(stage, 0, total)
             self.counter.setText("Writing the PDF")
 
     def _show(self, summary):
@@ -175,6 +196,12 @@ class ProgressDialog(QDialog):
         self.details.setPlainText("\n".join(summary.details))
         self.open_button.setVisible(summary.open_path is not None)
         self.folder_button.setVisible(summary.reveal is not None)
+        if summary.actions:
+            self.setMinimumWidth(DIALOG_WIDTH_WITH_ACTIONS)
+        for place, (label, callback) in enumerate(summary.actions, 1):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, run=callback, pressed=button: run(self, pressed))
+            self.actions.insertWidget(place, button)
         self.pages.setCurrentIndex(RESULT_PAGE)
 
     def _on_done(self, outcome):

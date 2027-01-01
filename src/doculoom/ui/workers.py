@@ -15,6 +15,10 @@ PREVIEW_BOX = QSize(240, 320)
 CHECK_THREADS = 4
 PREVIEW_THREADS = 2
 PROGRESS_INTERVAL = 0.04
+# The part of the progress bar, from start to end, that each stage of a merge fills.
+MERGE_SPANS = {"read": (0, 0.5), "convert": (0, 0.5), "copy": (0.5, 0.9), "write": (0.9, 1)}
+COMPRESSED_MERGE_SPANS = {"read": (0, 0.25), "convert": (0, 0.25), "copy": (0.25, 0.4), "write": (0.4, 0.45),
+                          "compress": (0.45, 1)}
 REPAIR_MESSAGES = {"repaired": "Repaired", "partial": "Partly repaired", "blank": "Looks blank"}
 PDF_SCAN_BYTES = 4_000_000
 FEATURE_MESSAGES = {
@@ -233,6 +237,9 @@ class Inspector(QObject):
     def submit_count(self, path, folder):
         return self._start(lambda job: lambda: count_pages(path, folder, lambda: job not in self.alive))
 
+    def submit_scan_count(self, path, password):
+        return self._start(lambda job: lambda: pages_to_scan(path, password, lambda: job not in self.alive))
+
     def submit_repair(self, path, out, password=""):
         return self._start(lambda job: lambda: repair_file(path, out, lambda: job not in self.alive, password))
 
@@ -246,6 +253,23 @@ class Inspector(QObject):
     def wait(self, milliseconds):
         """Wait for running checks to end and return whether they all have."""
         return self._pool.waitForDone(milliseconds)
+
+
+def pages_to_scan(path, password, cancelled):
+    """Return the number of pages of a PDF and the set of zero-based pages without usable text."""
+    import pdfplumber
+
+    from doculoom.engine.textlayer import garbled
+
+    without = set()
+    with pdfplumber.open(path, password=password or None) as pdf:
+        for index, page in enumerate(pdf.pages):
+            if cancelled():
+                break
+            if garbled(page.extract_text() or ""):
+                without.add(index)
+            page.close()
+        return len(pdf.pages), without
 
 
 class _PreviewTask(QRunnable):
@@ -286,11 +310,15 @@ class PreviewLoader(QObject):
 
 
 class _Worker(QObject):
-    """Base for long jobs that run on a background thread and report progress."""
+    """Base for long jobs that run on a background thread and report progress.
+
+    spans gives each stage its part of one progress bar; without it, the bar fills for each stage.
+    """
 
     progress = Signal(str, int, int, str)
     done = Signal(object)
     verb = "Compressing"
+    spans = None
     failed = Signal(str)
     cancelled = Signal()
 
@@ -337,6 +365,7 @@ class MergeWorker(_Worker):
         super().__init__()
         self.sources, self.out_path, self.opts, self.compression = sources, Path(out_path), opts, compression
         self.password = password
+        self.spans = COMPRESSED_MERGE_SPANS if compression else MERGE_SPANS
         self.staging = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 
     def cleanup(self):
@@ -363,6 +392,7 @@ class MergeWorker(_Worker):
             outcome.compressed = engine.compress_output(
                 target, self.compression, self.staging.name,
                 lambda page: self.report("compress", page, result.pages, name), self.is_cancelled,
+                lambda number, most: self.report("attempt", number, most, name),
             )
         except engine.Cancelled:
             outcome.note = "Compression was cancelled, so the merged file was saved uncompressed."
@@ -405,7 +435,7 @@ class CompressWorker(_Worker):
                 result = engine.compress_file(
                     source, self.out_dir, self.compression, self.staging.name,
                     lambda page: self.report("compress", page, max(pages, page), name), self.is_cancelled,
-                    self.password,
+                    self.password, lambda number, most: self.report("attempt", number, most, name),
                 )
                 outcome.items.append((key, result, ""))
             except engine.Cancelled:
@@ -457,7 +487,8 @@ class ConvertWorker(_Worker):
                     outcome.cancelled = True
                     break
                 except Exception as exc:
-                    outcome.items.append((key, name, [], "", engine.describe_error(exc, self.out_dir)))
+                    folder = self.out_dir or (source.origin or source.path).parent
+                    outcome.items.append((key, name, [], "", engine.describe_error(exc, folder)))
         return outcome
 
 
@@ -473,3 +504,16 @@ class PagesWorker(ConvertWorker):
     def convert(self, source, staging, on_page):
         return engine.pages_file(
             source, self.out_dir, staging, self.settings, self.password, on_page, self.is_cancelled)
+
+
+class ProtectWorker(ConvertWorker):
+    """Gives each (key, source) pair its new password, as a copy in a folder or, without a folder, in its place."""
+
+    verb = "Protecting"
+
+    def __init__(self, entries, out_dir):
+        super().__init__(entries, out_dir or ".", "pdf", None)
+        self.out_dir = out_dir
+
+    def convert(self, source, staging, on_page):
+        return [engine.protect_file(source, self.out_dir, self.is_cancelled)], ""

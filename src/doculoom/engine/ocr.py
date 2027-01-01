@@ -44,7 +44,8 @@ SCRIPT_LANGUAGES = {
 class Line:
     """One line of text, with its box in pixels from the top left.
 
-    words holds the (text, box) of each word, and numbers the numbers that two readings disagree on.
+    words holds the (text, box) of each word, numbers the numbers that two readings disagree on, and
+    styles whether each word is (bold, italic), when that is known.
     """
 
     text: str
@@ -53,6 +54,7 @@ class Line:
     paragraph: int
     words: list = field(default_factory=list)
     numbers: list = field(default_factory=list)
+    styles: list = field(default_factory=list)
 
 
 def _digits(text):

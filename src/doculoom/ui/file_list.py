@@ -1,7 +1,7 @@
 """The file list card: rows, page-range editing, drag and drop, passwords, repair, and hover preview."""
 import contextlib
 import tempfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
@@ -23,12 +23,16 @@ COLUMNS = {
     "pages": [("name", "Name", 0), ("type", "Type", 110), ("pages", "Pages", 120), ("status", "Status", 200)],
     "compress": [("name", "Name", 0), ("type", "Type", 90), ("original", "Original size", 120),
                  ("compressed", "Compressed size", 140), ("status", "Status", 160)],
+    "protect": [("name", "Name", 0), ("type", "Type", 60), ("password", "Password", 160), ("limits", "Limits", 170),
+                ("status", "Status", 140)],
 }
 ROW_HEIGHT = 56
 ICON_SIZE = 28
 PAD = 14
 PENCIL_SIZE = 14
 ALL_PAGES = "All pages"
+NO_PASSWORD = "No password"
+LIMIT_WORDS = ("print", "copy", "edit")
 HOVER_DELAY_MS = 500
 PREVIEW_CACHE_SIZE = 24
 PREVIEW_KINDS = ("pdf", "image")
@@ -41,6 +45,12 @@ def status_colour(level, base_palette):
         return base_palette.placeholderText().color()
     dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
     return QColor(palette.STATUS_COLOURS[level][1 if dark else 0])
+
+
+def limits_text(limits):
+    """Return the limits of a file in a few words."""
+    blocked = ", ".join(word for word in LIMIT_WORDS if word in limits)
+    return f"No {blocked}{' (forms OK)' if 'edit' in limits and 'forms' not in limits else ''}" if blocked else "–"
 
 
 class RowDelegate(QStyledItemDelegate):
@@ -104,8 +114,8 @@ class RowDelegate(QStyledItemDelegate):
                                PENCIL_SIZE, PENCIL_SIZE))
             if shown == ALL_PAGES:
                 colour = option.palette.placeholderText().color()
-        text = option.fontMetrics.elidedText(shown, mode, width)
         painter.setFont(option.font)
+        text = painter.fontMetrics().elidedText(shown, mode, width)
         painter.setPen(colour)
         painter.drawText(QRect(left, rect.top(), width, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         painter.restore()
@@ -241,6 +251,8 @@ class FileList(QFrame):
         self._requested = {}
         self._jobs = {}
         self._counting = {}
+        self._new_passwords = {}
+        self._limits = {}
         self.ask_pages = pages_dialog.ask_pages
         self._next_key = 0
         self._timer = QTimer(self)
@@ -250,6 +262,8 @@ class FileList(QFrame):
         self._notify_timer = QTimer(self)
         self._notify_timer.setSingleShot(True)
         self._notify_timer.timeout.connect(self.state_changed.emit)
+        if mode == "protect":
+            self.state_changed.connect(self._show_protection)
 
         self.tree.files_dropped.connect(self.add_files)
         self.tree.range_committed.connect(self._commit_range)
@@ -262,7 +276,7 @@ class FileList(QFrame):
     def set_cell(self, item, key, text):
         if key in self.tree.keys:
             item.setText(self.column(key), text)
-            if key == "status":
+            if key in ("status", "limits"):
                 item.setToolTip(self.column(key), text)
 
     def count(self):
@@ -287,12 +301,12 @@ class FileList(QFrame):
         original, work = Path(item.data(NAME, PATH)), item.data(NAME, WORK) or item.data(NAME, COUNTED)
         return engine.Source(
             Path(work) if work else original, item.data(NAME, RANGE) or "", original if work else None,
-            item.data(NAME, PASSWORD) or "",
+            item.data(NAME, PASSWORD) or "", self._new_password(item), self._limits_of(item),
         )
 
     def _blocked(self, item):
         """Return why the row cannot be turned into the target format, or an empty string."""
-        if self.mode == "pages":
+        if self.mode in ("pages", "protect"):
             return "" if item.data(NAME, KIND) == "pdf" else "Only PDFs"
         return engine.why_not(Path(item.data(NAME, PATH)), self.target) if self.target else ""
 
@@ -336,6 +350,8 @@ class FileList(QFrame):
                 level, message = "warn", reason
             elif self._range_error(item):
                 level, message = "error", self._range_error(item)
+            elif self.mode == "protect" and self._new_password(item) is None:
+                level, message = "warn", NO_PASSWORD
         item.setData(NAME, LEVEL, level)
         self.set_cell(item, "status", message)
 
@@ -385,6 +401,82 @@ class FileList(QFrame):
         """Return the names of the files that can be processed and have the feature, such as "form"."""
         return [item.text(NAME) for item in self._items()
                 if self._usable(item) and feature in (item.data(NAME, FEATURES) or [])]
+
+    def password_rows(self, selected_only=False):
+        """Return the PDF rows, or only the selected ones."""
+        return [item for item in self._items()
+                if item.data(NAME, KIND) == "pdf" and (item.isSelected() or not selected_only)]
+
+    @staticmethod
+    def opened_with_password(item):
+        return bool(item.data(NAME, PASSWORD))
+
+    def _new_password(self, item):
+        """Return the password the file is to get, an empty string to remove the one it has, or None when not set."""
+        return self._new_passwords.get(item.data(NAME, KEY))
+
+    def give_passwords(self, items, make):
+        """Set the new password of each row to what make() returns; an empty one removes the password of the file."""
+        for item in items:
+            self._new_passwords[item.data(NAME, KEY)] = make()
+            self._show_status(item)
+        self.tree.viewport().update()
+        self.state_changed.emit()
+
+    def _limits_of(self, item):
+        return self._limits.get(item.data(NAME, KEY), frozenset())
+
+    def give_limits(self, items, limits):
+        """Set what each file is not to allow. A file that has neither a password nor limits then counts as not set."""
+        for item in items:
+            key = item.data(NAME, KEY)
+            self._limits[key] = frozenset(limits)
+            if not limits and self._new_password(item) == "" and not self.opened_with_password(item):
+                del self._new_passwords[key]
+            self._show_status(item)
+        self.tree.viewport().update()
+        self.state_changed.emit()
+
+    def without_password(self):
+        """Return (name, reason) for every file that cannot be protected yet."""
+        self._check_repaired_copies()
+        status = self.column("status")
+        return [(item.text(NAME), NO_PASSWORD if self._usable(item) else item.text(status)) for item in self._items()
+                if not self._usable(item) or self._new_password(item) is None]
+
+    def damaged(self):
+        """Return the names of the files that are damaged, or were and have a repaired copy."""
+        return [item.text(NAME) for item in self._items() if item.data(NAME, REPAIRABLE) or item.data(NAME, WORK)]
+
+    def replaced(self, key):
+        """Note that the file of this row now has its new password and limits, or none."""
+        for item in self._items():
+            if item.data(NAME, KEY) == key:
+                item.setData(NAME, PASSWORD, self._new_password(item))
+                if not self._new_password(item) and not self._limits_of(item):
+                    self._new_passwords.pop(key, None)
+                item.setData(NAME, FEATURES, [])
+                item.setData(NAME, CHECKED, ("ok", "Ready"))
+        self._show_protection()
+
+    def _show_protection(self):
+        """Show the limits of each row and which rows share a password, numbering the groups from the top."""
+        counts = Counter(self._new_password(item) for item in self._items())
+        groups = {}
+        for item in self._items():
+            password = self._new_password(item)
+            if item.data(NAME, KIND) != "pdf":
+                text = "–"
+            elif password is None:
+                text = "Not set"
+            elif not password:
+                text = "Will be removed" if self.opened_with_password(item) else "None"
+            elif counts[password] == 1:
+                text = "Own password"
+            else:
+                text = f"Group {groups.setdefault(password, len(groups) + 1)} ({counts[password]} files)"
+            self.set_cell(item, "password", text)
+            self.set_cell(item, "limits", limits_text(self._limits_of(item)))
 
     def set_outcome(self, key, status, level, size=None):
         """Show the result of processing on the row with this key."""
@@ -505,7 +597,7 @@ class FileList(QFrame):
 
     def _selectable(self, kind, pages):
         """Return whether a file of this kind can have its pages chosen in this tool."""
-        if self.mode == "compress":
+        if "pages" not in self.tree.keys:
             return False
         if kind == "pdf":
             return True
@@ -565,14 +657,14 @@ class FileList(QFrame):
     def _item_clicked(self, item, column):
         if self.pending():
             return
-        if column == self.column("pages") and self.mode != "compress":
+        if self.tree.keys[column] == "pages":
             if item.flags() & Qt.ItemFlag.ItemIsEditable and item.data(NAME, LEVEL) != "busy":
                 if item.data(NAME, PAGES) is None:
                     self._count(item, "edit")
                 else:
                     self.tree.editItem(item, column)
             return
-        if column != self.column("status"):
+        if self.tree.keys[column] != "status":
             return
         if item.data(NAME, LOCKED):
             self._ask_for_passwords([i for i in self._items() if i.data(NAME, LOCKED)])
@@ -634,6 +726,7 @@ class FileList(QFrame):
 
     def _forget(self, item):
         job = item.data(NAME, JOB)
+        self._new_passwords.pop(item.data(NAME, KEY), None)
         self.inspector.cancel(job)
         self._jobs.pop(job, None)
         self._counting.pop(job, None)

@@ -4,12 +4,19 @@ from pathlib import Path
 
 from PIL import Image
 from pypdf import PdfReader, apply_configuration
+from pypdf.constants import UserAccessPermissions as Rights
 
 from doculoom.engine import office, text
 from doculoom.engine.kinds import MAX_TIFF_PAGES, ConversionError, PasswordError, classify
 
 
 MAX_STREAM_BYTES = 2_000_000_000
+LIMITS = {
+    "print": Rights.PRINT | Rights.PRINT_TO_REPRESENTATION,
+    "copy": Rights.EXTRACT,
+    "edit": Rights.MODIFY | Rights.ADD_OR_MODIFY | Rights.ASSEMBLE_DOC,
+    "forms": Rights.FILL_FORM_FIELDS,
+}
 
 
 def large_streams(function):
@@ -31,11 +38,12 @@ def _number(text, total):
     return int(text)
 
 
-def parse_pages(spec, total):
+def parse_pages(spec, total, clip=False):
     """Turn a spec such as '1-3,5,8-' into zero-based page indexes.
 
     A missing first page means page 1 and a missing last page means the last page, so '-' is every page and '-3' is 1-3.
-    "last" is the last page, and "odd" and "even" are every odd or even page.
+    "last" is the last page, and "odd" and "even" are every odd or even page. With clip, pages that the file does not
+    have are passed over instead of being an error.
     """
     if not spec.strip():
         return list(range(total))
@@ -46,7 +54,7 @@ def parse_pages(spec, total):
         part = part.strip()
         if part.lower() in ("odd", "even"):
             chosen = range(0 if part.lower() == "odd" else 1, total, 2)
-            if not chosen:
+            if not chosen and not clip:
                 raise ValueError(f"Page range '{part}' is outside 1-{total}")
             pages.extend(chosen)
             continue
@@ -56,10 +64,19 @@ def parse_pages(spec, total):
             last = (_number(hi, total) if hi.strip() else total) if sep else first
         except ValueError:
             raise ValueError(f"Invalid page range '{part}'") from None
+        if clip and first > total and (last >= first or not hi.strip()):
+            continue
+        if clip and last >= first:
+            last = min(last, total)
         if first < 1 or last > total or first > last:
             raise ValueError(f"Page range '{part}' is outside 1-{total}")
         pages.extend(range(first - 1, last))
     return pages
+
+
+def listed_pages(spec, total):
+    """Return the set of zero-based pages of a spec that a file has. An empty spec lists none."""
+    return set(parse_pages(spec, total, clip=True)) if spec.strip() else set()
 
 
 def open_pdf(path, password=""):
@@ -84,7 +101,11 @@ def accepts_password(path, password):
 def pdf_features(path, password=""):
     """Return which of "signed", "form", and "restricted" apply to a PDF."""
     reader = open_pdf(path, password)
-    features = {"restricted"} if reader.is_encrypted and not password else set()
+    features = set()
+    if reader.is_encrypted:
+        allowed = reader.user_access_permissions
+        if not password or any(allowed & rights != rights for rights in LIMITS.values()):
+            features.add("restricted")
     acro = reader.trailer["/Root"].get("/AcroForm")
     if acro is None:
         return features

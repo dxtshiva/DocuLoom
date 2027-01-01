@@ -15,10 +15,11 @@ from doculoom.engine.kinds import (
 from doculoom.engine.merge import merge, to_pdf
 from doculoom.engine.office import convert_office
 from doculoom.engine.shaped import COMPLEX_SCRIPTS
-from doculoom.engine.pages import large_streams, open_pdf, parse_pages
+from doculoom.engine.pages import large_streams, listed_pages, open_pdf, parse_pages
 from doculoom.engine.protect import save_new
 from doculoom.engine.report import Report
 from doculoom.engine.report import text as report_text
+from doculoom.engine.unfinished import kept_pages
 from doculoom.engine.word import pdf_to_docx
 
 MAX_PAGE_PIXELS = 250_000_000
@@ -182,13 +183,15 @@ def flattened(pdf, folder, cancelled):
     return out
 
 
-def _word_document(source, stem, folder, opts, on_page, cancelled):
+def _word_document(source, stem, folder, opts, on_page, cancelled, kept):
     """Make a .docx from a PDF and return (file, name) pairs and a note."""
-    pdf, _ = _chosen_pages(source, folder, cancelled)
+    pdf, pages = _chosen_pages(source, folder, cancelled)
+    listed = listed_pages(opts.ocr_pages, len(open_pdf(source.path, source.password).pages)) if opts.ocr_pages else set()
     out = folder / "layout.docx"
     report = Report()
     note = pdf_to_docx(flattened(pdf, folder, cancelled), out, on_page, cancelled, opts.ocr_languages, opts.ocr_force,
-                       report)
+                       report, {place for place, page in enumerate(pages) if page in listed}, kept)
+    report.listed = opts.ocr_pages
     staged = [(out, f"{stem}.docx")]
     if any(page.how != "text layer" for page in report.pages):
         written = folder / "report.txt"
@@ -216,7 +219,7 @@ def convert_file(source, out_dir, target, work, opts=None, output_password="", d
     """
     original = source.origin or source.path
     folder = Path(tempfile.mkdtemp(dir=work))
-    note, notes = "", []
+    note, notes, kept = "", [], None
     try:
         if target == "pdf":
             staged = [(to_pdf(source.path, folder, opts or Options(), cancelled), f"{original.stem}.pdf")]
@@ -225,7 +228,8 @@ def convert_file(source, out_dir, target, work, opts=None, output_password="", d
         elif classify(source.path) == "image":
             staged = _picture(source, original.stem, target, folder)
         elif target == "docx":
-            staged, note = _word_document(source, original.stem, folder, opts or Options(), on_page, cancelled)
+            kept = kept_pages(source, opts or Options())
+            staged, note = _word_document(source, original.stem, folder, opts or Options(), on_page, cancelled, kept)
         elif target in PAGE_DEVICES:
             staged = _page_pictures(source, original.stem, target, folder, dpi, on_page, cancelled)
         else:
@@ -233,6 +237,8 @@ def convert_file(source, out_dir, target, work, opts=None, output_password="", d
         written = []
         for path, name in staged:
             written.append(save_new(path, Path(out_dir) / name, output_password if target == "pdf" else ""))
+        if kept:
+            kept.clear()
         return written, "; ".join(filter(None, [note, *notes]))
     finally:
         shutil.rmtree(folder, ignore_errors=True)

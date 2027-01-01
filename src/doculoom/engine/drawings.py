@@ -22,6 +22,7 @@ READ_ALONE = 60
 CLOSE = 0.7
 UNSURE = 40
 TALL = 1.8
+LEAST_LETTERS = 4
 
 
 def _spread(first, second):
@@ -123,39 +124,79 @@ def _count(line):
     return len(line.text.split())
 
 
+def _factor(grey, dpi):
+    return max(SCALE / dpi, SCALE * PAGE_INCHES / max(grey.shape))
+
+
+def _ink(grey, factor):
+    """Return the page made smaller by the factor: a mask of its ink, and one of its sharp edges."""
+    small = cv2.resize(grey, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    paper = cv2.morphologyEx(small, cv2.MORPH_CLOSE, np.ones((SCALE // 2 | 1,) * 2, np.uint8))
+    paper = np.maximum(cv2.blur(paper, (31, 31)), np.percentile(small, 80) * DIMMEST)
+    light = paper.mean()
+    sharp = cv2.morphologyEx(small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > light * SHARP
+    return (paper - small > light * DARKER).astype(np.uint8), sharp.astype(np.uint8)
+
+
+def _area(box, margin):
+    left, top, right, bottom = box
+    return np.s_[max(int(top - margin), 0):int(bottom + margin) + 1, max(int(left - margin), 0):int(right + margin) + 1]
+
+
+def unread(grey, lines, taken, dpi):
+    """Return the boxes of the parts of a page that hold letters outside the lines that were read, by paragraph.
+
+    taken holds the boxes to leave out.
+    """
+    factor = _factor(grey, dpi)
+    ink, sharp = _ink(grey, factor)
+    for box in [*taken, *(box for line in lines for _, box in line.words or [(line.text, line.box)])]:
+        ink[_area([value * factor for value in box], 2)] = 0
+    labels, parts = cv2.connectedComponentsWithStats(ink, connectivity=8)[1:3]
+    edges = np.bincount(labels[(ink & sharp) > 0], minlength=len(parts))
+    x, y, width, height, area = parts.T
+    rim = SCALE // 10
+    letters = ((height >= SCALE * 0.05) & (height <= SCALE * 0.4) & (width <= SCALE * 2.5) & (edges >= 4)
+               & (np.minimum(x, y) > rim) & (x + width < ink.shape[1] - rim) & (y + height < ink.shape[0] - rim))
+    letters[0] = False
+    text = letters[labels].astype(np.uint8)
+    joined = cv2.morphologyEx(text, cv2.MORPH_CLOSE, np.ones((22, 40), np.uint8))
+    found = []
+    for x, y, width, height, _ in cv2.connectedComponentsWithStats(joined, connectivity=8)[2][1:].tolist():
+        part = np.s_[y:y + height, x:x + width]
+        if width >= SCALE * 0.6 and len(np.unique(labels[part] * text[part])) > LEAST_LETTERS:
+            box = (max(x - 6, 0), max(y - 6, 0), min(x + width + 6, ink.shape[1]), min(y + height + 6, ink.shape[0]))
+            found.append(tuple(int(value / factor) for value in box))
+    return sorted(found, key=lambda box: (box[1], box[0]))
+
+
 def find(grey, lines, tables, dpi, taken=()):
-    """Return the boxes of the drawings of a page, and the tables that hold a drawing.
+    """Return the boxes of the drawings of a page, and (table, boxes) for each table that has drawings on it.
 
     A drawing is at least about 2 cm long on a page of A4 size. Its labels are in its box. lines holds the text read
     from the page outside the tables, and taken the boxes to leave out.
     """
-    factor = max(SCALE / dpi, SCALE * PAGE_INCHES / max(grey.shape))
+    factor = _factor(grey, dpi)
     grey = grey.copy()
     for table in tables:
         left, top, right, bottom = table.box
         part = grey[top:bottom, left:right]
         part[grid.bare_lines(part, table)[1]] = np.median(part)
-    small = cv2.resize(grey, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-    paper = cv2.morphologyEx(small, cv2.MORPH_CLOSE, np.ones((SCALE // 2 | 1,) * 2, np.uint8))
-    paper = np.maximum(cv2.blur(paper, (31, 31)), np.percentile(small, 80) * DIMMEST)
-    light = paper.mean()
-    ink = (paper - small > light * DARKER).astype(np.uint8)
-    sharp = (cv2.morphologyEx(small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > light * SHARP).astype(np.uint8)
+    ink, sharp = _ink(grey, factor)
 
-    def area(box, margin):
-        left, top, right, bottom = box
-        return np.s_[max(int(top - margin), 0):int(bottom + margin) + 1, max(int(left - margin), 0):int(right + margin) + 1]
-
-    left_out = []
+    covered = []
     for table in tables:
         box = [value * factor for value in table.box]
-        part = area(box, 0)
-        if any(_is_drawn(piece, size) for piece, size in _parts(ink[part], sharp[part])):
-            left_out.append(table)
-        ink[area(box, 3)] = 0
+        part = _area(box, 0)
+        left, top = part[1].start, part[0].start
+        drawn = [[round(value / factor) for value in (x0 + left, y0 + top, x1 + left, y1 + top)]
+                 for (x0, y0, x1, y1), size in _parts(ink[part], sharp[part]) if _is_drawn((x0, y0, x1, y1), size)]
+        if drawn:
+            covered.append((table, drawn))
+        ink[_area(box, 3)] = 0
 
     for box in taken:
-        ink[area([value * factor for value in box], 3)] = 0
+        ink[_area([value * factor for value in box], 3)] = 0
 
     lines = [_scaled(line, factor) for line in lines if any(map(str.isalnum, line.text))]
     height = lambda box: box[3] - box[1]
@@ -167,7 +208,7 @@ def find(grey, lines, tables, dpi, taken=()):
         plain = height(line.box) < tall * TALL and filled > CLOSE
         for box in [line.box] if plain else [box for _, box in line.words]:
             if height(box) < tall * (2.2 if line.confidence >= SURE else TALL):
-                ink[area(box, 2)] = 0
+                ink[_area(box, 2)] = 0
 
     sure = [box for line in lines if line.confidence >= SURE and _count(line) > 1 for _, box in line.words
             if height(box) < tall * 3]
@@ -189,4 +230,4 @@ def find(grey, lines, tables, dpi, taken=()):
                 box = _joined(box, rule)
         if _large(box, ink[box[1]:box[3], box[0]:box[2]].mean()) and _shared(box, prose) <= 0.3:
             found.append([round(value / factor) for value in _with_labels(box, lines, tall)])
-    return sorted(found, key=lambda box: (box[1], box[0])), left_out
+    return sorted(found, key=lambda box: (box[1], box[0])), covered

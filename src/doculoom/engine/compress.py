@@ -47,6 +47,18 @@ def steps(dpi, quality, has_target):
     return chosen
 
 
+def _attempts(settings, on_attempt):
+    """Yield (index, DPI, quality) for each set of settings to try.
+
+    With a target size, on_attempt(number, most) is called before each attempt, where most is how many there can be.
+    """
+    chosen = steps(settings.dpi, settings.quality, settings.target_bytes)
+    for index, (dpi, quality) in enumerate(chosen):
+        if on_attempt and settings.target_bytes:
+            on_attempt(index + 1, len(chosen))
+        yield index, dpi, quality
+
+
 def _smallest(candidates, target):
     """Build candidates in turn and return the smallest, stopping once the target is met.
 
@@ -86,10 +98,11 @@ def _subset_fonts(path, work, cancelled):
         out.unlink(missing_ok=True)
 
 
-def compress_pdf(src, work, settings, on_page=None, cancelled=lambda: False, password="", notes=None):
+def compress_pdf(src, work, settings, on_page=None, cancelled=lambda: False, password="", notes=None,
+                 on_attempt=None):
     """Write compressed versions of a PDF into work and return the best one."""
     def candidates():
-        for index, (dpi, quality) in enumerate(steps(settings.dpi, settings.quality, settings.target_bytes)):
+        for index, dpi, quality in _attempts(settings, on_attempt):
             out = Path(work) / f"pass{index}.pdf"
             try:
                 pdfimages.shrink_pictures(src, out, dpi, quality, password, on_page, cancelled,
@@ -177,14 +190,14 @@ def _pdf_pages(frames):
     return pages, keep_bits
 
 
-def compress_image(src, work, settings, to_pdf_output=False, cancelled=lambda: False):
+def compress_image(src, work, settings, to_pdf_output=False, cancelled=lambda: False, on_attempt=None):
     """Write compressed versions of an image into work and return the best one, or None."""
     with Image.open(src) as img:
         if getattr(img, "is_animated", False) and img.format in ("GIF", "PNG") and not to_pdf_output:
             return None
 
     def candidates():
-        for index, (dpi, quality) in enumerate(steps(settings.dpi, settings.quality, settings.target_bytes)):
+        for index, dpi, quality in _attempts(settings, on_attempt):
             if cancelled():
                 raise Cancelled()
             kind, frames, extra = _load_frames(src, dpi)
@@ -202,10 +215,10 @@ def compress_image(src, work, settings, to_pdf_output=False, cancelled=lambda: F
     return _smallest(candidates(), settings.target_bytes)
 
 
-def compress_office(src, work, settings, cancelled=lambda: False):
+def compress_office(src, work, settings, cancelled=lambda: False, on_attempt=None):
     """Write compressed versions of an Office file into work and return the best one."""
     def candidates():
-        for index, (dpi, quality) in enumerate(steps(settings.dpi, settings.quality, settings.target_bytes)):
+        for index, dpi, quality in _attempts(settings, on_attempt):
             out = Path(work) / f"pass{index}{Path(src).suffix.lower()}"
             try:
                 ooxml.rewrite(src, out, dpi, quality, cancelled)
@@ -218,7 +231,8 @@ def compress_office(src, work, settings, cancelled=lambda: False):
 
 
 @large_streams
-def compress_file(source, out_dir, settings, work, on_page=None, cancelled=lambda: False, output_password=""):
+def compress_file(source, out_dir, settings, work, on_page=None, cancelled=lambda: False, output_password="",
+                  on_attempt=None):
     """Compress one source into out_dir and describe the outcome.
 
     output_password protects a PDF result, which is then saved even when it is not smaller.
@@ -228,12 +242,13 @@ def compress_file(source, out_dir, settings, work, on_page=None, cancelled=lambd
     folder = Path(tempfile.mkdtemp(dir=work))
     pdf, notes = None, []
     if kind == "image":
-        best = compress_image(source.path, folder, settings, settings.image_output == "pdf", cancelled)
+        best = compress_image(source.path, folder, settings, settings.image_output == "pdf", cancelled, on_attempt)
     elif Path(source.path).suffix.lower() in OOXML_EXT and settings.image_output == "keep":
-        best = compress_office(source.path, folder, settings, cancelled)
+        best = compress_office(source.path, folder, settings, cancelled, on_attempt)
     else:
         pdf = source.path if kind == "pdf" else to_pdf(source.path, folder, Options(), cancelled)
-        best = compress_pdf(Path(pdf).resolve(), folder, settings, on_page, cancelled, source.password, notes)
+        best = compress_pdf(Path(pdf).resolve(), folder, settings, on_page, cancelled, source.password, notes,
+                            on_attempt)
 
     result = CompressResult(name=original.name, original_size=original.stat().st_size, notes=notes)
     if best is not None:
@@ -264,10 +279,10 @@ def _finish(result, best, original, out_dir, settings, folder, pdf, password, ou
 
 
 @large_streams
-def compress_output(path, settings, work, on_page=None, cancelled=lambda: False):
+def compress_output(path, settings, work, on_page=None, cancelled=lambda: False, on_attempt=None):
     """Compress a merged PDF in place and describe the outcome."""
     path = Path(path)
-    best = compress_pdf(path, work, settings, on_page, cancelled)
+    best = compress_pdf(path, work, settings, on_page, cancelled, on_attempt=on_attempt)
     result = CompressResult(name=path.name, original_size=path.stat().st_size, size=best.stat().st_size)
     if result.size > (1 - MIN_SAVING) * result.original_size:
         return result

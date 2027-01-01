@@ -32,6 +32,9 @@ class Source:
     pages: str = ""
     origin: Path | None = None
     password: str = field(default="", repr=False)
+    new_password: str | None = field(default=None, repr=False)
+    limits: frozenset = frozenset()
+    owner_password: str = field(default="", repr=False)
 
 
 @dataclass
@@ -54,6 +57,7 @@ class Options:
     bookmarks: bool = True
     ocr_languages: str = ""
     ocr_force: bool = False
+    ocr_pages: str = ""
 
 
 @dataclass

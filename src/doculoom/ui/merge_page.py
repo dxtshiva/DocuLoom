@@ -29,7 +29,10 @@ def toolbar(actions):
 
 
 class FilePage(QWidget):
-    """A file list with a settings panel, a status note, and one main action."""
+    """A file list with a settings panel, a status note, and one main action.
+
+    protect_note is the note in the Protect output card; a page without that card sets it to None.
+    """
 
     mode = "merge"
     action = "Merge"
@@ -42,7 +45,7 @@ class FilePage(QWidget):
         self.files = FileList(self.mode)
 
         actions = [("Add files", self.choose_files), ("Remove", self.files.remove_selected), ("Clear", self.files.clear)]
-        if self.mode != "compress":
+        if "pages" in self.files.tree.keys:
             actions.append(("Pages…", self.choose_pages))
         left = QVBoxLayout()
         left.setSpacing(12)
@@ -52,8 +55,10 @@ class FilePage(QWidget):
         top = QHBoxLayout()
         top.setSpacing(16)
         top.addLayout(left, 1)
-        self.protect = ProtectCard(self.protect_note)
-        side = side_panel([*cards, self.protect.frame])
+        if self.protect_note is not None:
+            self.protect = ProtectCard(self.protect_note)
+            cards = [*cards, self.protect.frame]
+        side = side_panel(cards)
         top.addWidget(side)
 
         self.note = QLabel()
@@ -93,14 +98,18 @@ class FilePage(QWidget):
 
     def refresh_state(self):
         count, pending = self.files.count(), self.files.pending()
-        ready = len(self.files.entries())
+        usable = len(self.files.entries())
         if pending:
             self.note.setText(f"Checking {pending} file{'s' if pending != 1 else ''}…")
         elif count:
-            self.note.setText(f"{ready} of {count} file{'s' if count != 1 else ''} ready")
+            self.note.setText(f"{self.ready(usable)} of {count} file{'s' if count != 1 else ''} ready")
         else:
             self.note.setText("Add files to get started")
-        self.action_button.setEnabled(ready > 0 and pending == 0)
+        self.action_button.setEnabled(usable > 0 and pending == 0)
+
+    def ready(self, usable):
+        """Return how many of the files that can be processed are ready for it."""
+        return usable
 
     def choose_files(self):
         patterns = " ".join(f"*{ext}" for ext in sorted(self.accepted))

@@ -1,4 +1,5 @@
 """Charts, stamps, signatures, and other drawings on a scanned page."""
+import io
 from datetime import datetime
 
 import cv2
@@ -186,11 +187,12 @@ def table_page():
     return page, ImageDraw.Draw(page), table
 
 
-def test_a_drawing_inside_a_table_is_left_out_and_named():
+def test_a_drawing_inside_a_table_is_found_with_its_place():
     page, draw, table = table_page()
     assert found(page, tables=[table]) == ([], [])
-    signature(draw, 1500, ROWS[1] + 60)
-    assert found(page, tables=[table]) == ([], [table])
+    signed = signature(draw, 1500, ROWS[1] + 60)
+    ((place, boxes),) = found(page, tables=[table])[1]
+    assert place is table and len(boxes) == 1 and close(boxes[0], signed)
 
 
 def test_letters_in_a_table_are_not_drawings():
@@ -205,8 +207,8 @@ class Quiet(Watcher):
     def __init__(self, lines=()):
         self.lines = list(lines)
 
-    def read(self, image, languages, dpi):
-        return self.lines, []
+    def read(self, image, languages, dpi, block=False):
+        return ([], []) if block else (self.lines, [])
 
 
 def parts(page, lines=(), tables=()):
@@ -252,7 +254,7 @@ def test_only_clearly_read_text_makes_a_chart_a_table(text, confidence, kind):
 def test_a_narrow_strip_along_the_edge_of_a_page_is_not_a_picture(box, kept):
     page, _ = blank()
     reader = Quiet()
-    reader.read = lambda image, languages, dpi: ([], [box])
+    reader.read = lambda image, languages, dpi, block=False: ([], [] if block else [box])
     items = scan._read_parts(reader, page.convert("RGB"), page, [], 300, "eng", False)[0]
     assert [item.box for item in items] == ([box] if kept else [])
 
@@ -262,27 +264,88 @@ def test_an_empty_ruled_form_stays_a_table():
     assert [item.kind for item in parts(page, tables=[table])] == ["table"]
 
 
-def test_the_table_that_holds_a_drawing_is_marked():
+def opened(data):
+    return Image.open(io.BytesIO(data))
+
+
+def test_a_table_cell_under_a_signature_keeps_its_picture():
     page, draw, table = table_page()
     signature(draw, 1500, ROWS[1] + 60)
     (item,) = parts(page, tables=[table])
-    assert item.kind == "table" and item.drawing_left_out
+    assert item.kind == "table" and list(item.covered) == [(1, 3)]
+    assert opened(item.covered[1, 3]).size == pytest.approx((COLUMNS[4] - COLUMNS[3], ROWS[3] - ROWS[1]), abs=6)
 
 
-def test_the_report_names_the_pages_with_a_drawing_left_out():
-    pages = [PageReading(number=n, how="recognised", lines=[("x" * 200, 95, "line 1")], drawing_left_out=n != 2) for n in (1, 2, 3)]
+def test_a_stamp_over_two_rows_gives_each_cell_its_picture():
+    page, draw, table = table_page()
+    draw.ellipse((1500, ROWS[4] - 90, 1900, ROWS[4] + 190), outline=60, width=8)
+    (item,) = parts(page, tables=[table])
+    assert set(item.covered) >= {(3, 3), (4, 3)} and (1, 1) not in item.covered
+
+
+def test_word_shows_the_picture_and_the_text_of_a_covered_cell(tmp_path):
+    picture = io.BytesIO()
+    Image.new("RGB", (400, 150), "navy").save(picture, "PNG")
+    item = scan.Item("table", (100, 100, 900, 400), rows=[["name", "signed here"], ["b", ""]], cells=[[95.0] * 2] * 2,
+                     spans=[(r, c, 1, 1) for r in (0, 1) for c in (0, 1)], widths=[400, 400],
+                     covered={(0, 1): picture.getvalue(), (1, 1): picture.getvalue()})
+    word._write([(595, 842, word._scan_blocks([item], 2480, 3508, 0.24))], tmp_path / "out.docx")
+    document = Document(tmp_path / "out.docx")
+    cells = [document.tables[0].cell(r, 1) for r in (0, 1)]
+    assert cells[0].text.strip() == "signed here" and all(len(cell._tc.xpath(".//w:drawing")) == 1 for cell in cells)
+    assert all(shape.width.pt <= 400 * 0.24 for shape in document.inline_shapes)
+
+
+def test_the_report_names_the_covered_cells():
+    pages = [PageReading(number=n, how="recognised", lines=[("x" * 200, 95, "line 1")],
+                         covered=["table row 4, column 3"] if n != 2 else []) for n in (1, 2, 3)]
     text = report.text(report.Report(pages=pages), "a.pdf", datetime(2026, 12, 31))
-    assert "A drawing in a table was left out on page 1, 3" in text
+    assert "Page 1, table row 4, column 3" in text and "Page 3, table row 4, column 3" in text and "Page 2, table" not in text
 
 
-def test_the_result_names_the_page_with_a_drawing_left_out(tmp_path, monkeypatch):
+def test_the_result_names_the_page_with_covered_cells(tmp_path, monkeypatch):
     page, _, _ = table_page()
     pdf = scanned_pdf(tmp_path / "scan.pdf", page.convert("RGB"))
+    picture = io.BytesIO()
+    Image.new("RGB", (400, 150), "navy").save(picture, "PNG")
     table = scan.Item("table", (100, 100, 900, 400), rows=[["a", "b"]], cells=[[95.0, 95.0]],
-                      spans=[(0, 0, 1, 1), (0, 1, 1, 1)], widths=[400, 400], drawing_left_out=True)
+                      spans=[(0, 0, 1, 1), (0, 1, 1, 1)], widths=[400, 400], covered={(0, 1): picture.getvalue()})
     monkeypatch.setattr(ocr, "Reader", lambda folder: Quiet())
     monkeypatch.setattr(Quiet, "close", lambda self: None, raising=False)
     monkeypatch.setattr(scan, "read_page", lambda *parts: (page.convert("RGB"), [table], "eng", False))
     note = word.pdf_to_docx(pdf, tmp_path / "out.docx")
-    assert "A drawing in a table was left out on page 1" in note
-    assert Document(tmp_path / "out.docx").tables[0].cell(0, 0).text == "a"
+    assert "Check the table cells under a stamp or signature on page 1" in note
+
+
+@pytest.mark.parametrize("text, confidence, kept", [("NV NV", 51, []), ("PAID", 93, ["PAID"]), ("PAlD", 60, [])])
+def test_only_clear_words_are_kept_from_a_signature_or_stamp(text, confidence, kept):
+    page, draw = blank()
+    draw.ellipse((1500, 2500, 1900, 2900), outline=60, width=8)
+    items = parts(page, [line(text, (1640, 2680, 1760, 2715), confidence)])
+    assert [item.text for item in items if item.kind == "text"] == kept
+    assert [item.kind for item in items if item.kind == "picture"] == ["picture"]
+
+
+def test_doubtful_words_in_a_chart_stay_as_text():
+    page, draw = blank()
+    bars(draw)
+    items = parts(page, [line("Rent", (1020, 1000, 1140, 1035), 55)])
+    assert [item.text for item in items if item.kind == "text"] == ["Rent"]
+
+
+def test_a_doubtful_line_of_a_paragraph_that_runs_into_a_drawing_stays_whole():
+    page, draw = blank()
+    box = signature(draw)
+    text = "a line of many words that runs on"
+    items = parts(page, [line(text, (900, box[1], box[2], box[3]), 60)])
+    assert text in [item.text for item in items]
+
+
+def test_words_beside_a_signature_on_the_same_line_stay():
+    page, draw = blank()
+    box = signature(draw)
+    beside = line("Signed", (900, box[1] + 30, 1100, box[1] + 70), 60)
+    beside.words.append(("NV", box))
+    beside.text, beside.box = "Signed NV", (900, box[1], box[2], box[3])
+    items = parts(page, [beside])
+    assert [item.text for item in items if item.kind == "text"] == ["Signed"]

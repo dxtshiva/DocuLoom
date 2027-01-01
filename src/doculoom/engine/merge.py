@@ -43,7 +43,7 @@ def _nothing_merged(skipped):
 def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, password=""):
     """Merge sources into out_path and return a MergeResult. A password encrypts the output.
 
-    progress(stage, done, total, label) is called with stage "convert" (files),
+    progress(stage, done, total, label) is called with stage "read" (PDF files), "convert" (other files),
     "copy" (pages), and "write" (saving the output).
     """
     opts = opts or Options()
@@ -51,12 +51,14 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
     report = progress or (lambda *args: None)
     skipped = []
     plan = []
+    stage = "read"
     with tempfile.TemporaryDirectory() as tmp:
         for index, source in enumerate(sources):
             if cancelled():
                 raise Cancelled()
             original = source.origin or source.path
-            report("convert", index, len(sources), original.name)
+            stage = "read" if classify(source.path) == "pdf" else "convert"
+            report(stage, index, len(sources), original.name)
             try:
                 pdf = to_pdf(source.path, Path(tmp), opts, cancelled)
                 pages = parse_pages(source.pages, len(open_pdf(pdf, source.password).pages))
@@ -65,7 +67,7 @@ def merge(sources, out_path, opts=None, progress=None, cancelled=lambda: False, 
                 raise
             except Exception as exc:
                 skipped.append((original.name, describe_error(exc)))
-        report("convert", len(sources), len(sources), "")
+        report(stage, len(sources), len(sources), "")
 
         total = sum(len(pages) for _, pages, _, _ in plan)
         if not total:

@@ -2,14 +2,14 @@
 import io
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from statistics import median
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from doculoom.engine import drawings, grid
+from doculoom.engine import drawings, grid, letters
 
 SKEW_LIMIT = 5.0
 SKEW_STEP = 0.1
@@ -22,6 +22,11 @@ BEND_REACH = 9
 BEND_SMALLEST = 2
 LITTLE_ENGLISH = 0.2
 CHART_TEXT = 60
+AGAIN_SURE = 45
+CLEAR_WORD = 80
+MOST_STRAY = 4
+SMALL_DRAWING_INCHES = 1.65
+COVERED_SHARE = 0.25
 RIM_PICTURE = 0.12
 POOR_ENGLISH = 65
 BULLET = re.compile(r"^\s*[•●○◦▪■‣·*\-–—]\s+(?=\S)")
@@ -47,9 +52,9 @@ WINDOW_OFFSET = 10
 class Item:
     """One part of a page: "text", "bullet", "number", "table", "picture", or "formula", with its box in pixels.
 
-    spread is the width of a letter in pixels. lines holds the (text, confidence, numbers to check) of each line. For a
-    table, rows, cells, and checks hold the text, confidence, and numbers to check of each cell, and spans the (row,
-    column, rows covered, columns covered). drawing_left_out tells that a table holds a drawing that is not kept.
+    spread is the width of a letter in pixels. lines holds the (text, confidence, numbers to check, styles of the
+    words) of each line. For a table, rows, cells, and checks hold the text, confidence, and numbers to check of each
+    cell, and spans the (row, column, rows covered, columns covered). covered holds the picture of each cell under a drawing, by (row, column).
     """
 
     kind: str
@@ -67,7 +72,7 @@ class Item:
     checks: dict = field(default_factory=dict)
     spans: list = field(default_factory=list)
     widths: list = field(default_factory=list)
-    drawing_left_out: bool = False
+    covered: dict = field(default_factory=dict)
 
 
 def _ink(grey):
@@ -248,11 +253,11 @@ def _paragraph_items(lines, points):
         if parts:
             kind, first, start = parts
             texts = [first, *(line.text for line in group[1:])]
-            items.append(Item(kind, box, _join(texts), size, spread, start=start, confidence=confidence,
-                              lines=[(text, line.confidence, line.numbers) for text, line in zip(texts, group)]))
+            items.append(Item(kind, box, _join(texts), size, spread, start=start, confidence=confidence, lines=[
+                (text, line.confidence, line.numbers, line.styles[-len(text.split()):]) for text, line in zip(texts, group)]))
         else:
             items.append(Item("text", box, _join([line.text for line in group]), size, spread, confidence=confidence,
-                              lines=[(line.text, line.confidence, line.numbers) for line in group]))
+                              lines=[(line.text, line.confidence, line.numbers, line.styles) for line in group]))
     return items
 
 
@@ -322,6 +327,57 @@ def _is_chart(grey, table, item):
                for r, c, down, across in table.cells)
 
 
+def _missed_lines(reader, readable, grey, lines, taken, dpi, languages):
+    """Read the parts of a page that hold unread letters and return the lines that are read well enough."""
+    found = []
+    for number, box in enumerate(drawings.unread(grey, lines, taken, dpi), 1):
+        part = [line for line in reader.read(readable.crop(box), languages, dpi, block=True)[0]
+                if line.confidence >= AGAIN_SURE]
+        if sum(len(line.text.split()) for line in part) < 2 and not any(line.confidence >= HEADING_SURE for line in part):
+            continue
+        left, top = box[:2]
+        move = lambda inner: (inner[0] + left, inner[1] + top, inner[2] + left, inner[3] + top)
+        for line in part:
+            line.box, line.words = move(line.box), [(text, move(inner)) for text, inner in line.words]
+            line.paragraph -= number * 1000
+        found += part
+    return found
+
+
+def _without_stray_letters(lines, boxes):
+    """Return the lines without the doubtful words that lie in the boxes of signatures, stamps, and logos.
+
+    A line of more than MOST_STRAY words is a line of a paragraph and stays whole.
+    """
+    def outside(box):
+        x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        return not any(left <= x <= right and top <= y <= bottom for left, top, right, bottom in boxes)
+
+    result = []
+    for line in lines:
+        words = [(text, box) for text, box in line.words or [(line.text, line.box)] if outside(box)]
+        if line.confidence >= CLEAR_WORD or len(line.text.split()) > MOST_STRAY or len(words) == len(line.words or [line]):
+            result.append(line)
+        elif words:
+            box = (min(box[0] for _, box in words), min(box[1] for _, box in words),
+                   max(box[2] for _, box in words), max(box[3] for _, box in words))
+            result.append(replace(line, text=" ".join(text for text, _ in words), box=box, words=words))
+    return result
+
+
+def _covered_cells(image, table, boxes):
+    """Return the picture of each cell of a table that a drawing lies on, by (row, column)."""
+    pictures = {}
+    for r, c, down, across in table.cells:
+        cell = table.columns[c], table.rows[r], table.columns[c + across], table.rows[r + down]
+        for box in boxes:
+            wide, high = min(cell[2], box[2]) - max(cell[0], box[0]), min(cell[3], box[3]) - max(cell[1], box[1])
+            smaller = min((part[2] - part[0]) * (part[3] - part[1]) for part in (cell, box))
+            if wide > 0 and high > 0 and wide * high >= smaller * COVERED_SHARE:
+                pictures[r, c] = _png(image.crop(cell))
+    return pictures
+
+
 def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
     """Return the items of a levelled page, the model codes used, and the confidence of its text out of 100.
 
@@ -337,8 +393,9 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
         rest[box[1]:box[3], box[0]:box[2]] = paper
     remaining = Image.fromarray(rest)
     lines, pictures = reader.read(remaining, languages, dpi)
-    items = _paragraph_items(lines, points)
-    text_lines, tabled = list(lines), []
+    grey = np.asarray(image.convert("L"))
+    missed = _missed_lines(reader, readable, grey, lines, [*(table.box for table in tables), *formulas], dpi, languages)
+    cell_lines, tabled = [], []
 
     for table in tables:
         size = len(table.rows) - 1, len(table.columns) - 1
@@ -346,7 +403,7 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
         checks = {}
         for (r, c, _, _), picture in zip(table.cells, grid.cell_pictures(np.asarray(readable), table)):
             found = reader.read_cell(Image.fromarray(picture), languages, dpi)
-            text_lines += found
+            cell_lines += found
             numbers = [number for line in found for number in line.numbers]
             if numbers:
                 checks[r, c] = numbers
@@ -355,15 +412,23 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
         widths = [right - left for left, right in zip(table.columns, table.columns[1:])]
         tabled.append(Item("table", table.box, rows=cells, cells=sureness, checks=checks, spans=table.cells,
                            widths=widths))
-    if few_dots and languages == "hin+eng" and _english_share(text_lines) < LITTLE_ENGLISH:
+    if few_dots and languages == "hin+eng" and _english_share([*lines, *missed, *cell_lines]) < LITTLE_ENGLISH:
         return _read_parts(reader, image, readable, tables, dpi, "hin", few_dots)
-    _settle_sizes(items, [((line.box[3] - line.box[1]) * points * SIZE_PER_HEIGHT, _spread(line), len(line.text))
-                          for line in text_lines[len(lines):]])
-    grey = np.asarray(image.convert("L"))
     kept = [(table, item) for table, item in zip(tables, tabled) if not _is_chart(grey, table, item)]
-    drawn, left_out = drawings.find(grey, lines, [table for table, _ in kept], dpi, formulas)
+    drawn, covered = drawings.find(grey, [*lines, *missed], [table for table, _ in kept], dpi, formulas)
+    small = [box for box in drawn if min(box[2] - box[0], box[3] - box[1]) <= SMALL_DRAWING_INCHES * dpi]
+    lines, missed = _without_stray_letters(lines, small), _without_stray_letters(missed, small)
+    for line, styles in zip([*lines, *missed], letters.styles(grey, [*lines, *missed])):
+        line.styles = styles
+    items = _paragraph_items(lines, points)
+    for item in _paragraph_items(missed, points):
+        _place(items, item)
+    _settle_sizes(items, [((line.box[3] - line.box[1]) * points * SIZE_PER_HEIGHT, _spread(line), len(line.text))
+                          for line in cell_lines])
     for table, item in kept:
-        item.drawing_left_out = any(table is other for other in left_out)
+        for other, boxes in covered:
+            if other is table:
+                item.covered = _covered_cells(image, table, boxes)
         _place(items, item)
     for box in formulas:
         _place(items, Item("formula", box, data=_png(image.crop(box))))
@@ -371,6 +436,7 @@ def _read_parts(reader, image, readable, tables, dpi, languages, few_dots):
                 and not _is_rim(box, image.size) and not any(_crosses(box, other) for other in [*drawn, *(table.box for table, _ in kept)])]
     for box in [*drawn, *pictures]:
         _place(items, Item("picture", tuple(box), data=_png(image.crop(box))))
+    text_lines = [*lines, *missed, *cell_lines]
     confidence = (sum(line.confidence * len(line.text) for line in text_lines)
                   / max(sum(len(line.text) for line in text_lines), 1))
     return items, languages, confidence
