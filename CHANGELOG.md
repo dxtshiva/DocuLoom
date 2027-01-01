@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 - 2027-01-01
+
+- Add the Protect tool and finish scanned pages in PDF to Word
+- Support Office 2007 and keep page ranges whole while they are typed
+
 ## 0.2.0 - 2026-12-31
 
 - Keep charts, stamps, and signatures from scanned pages in PDF to Word
